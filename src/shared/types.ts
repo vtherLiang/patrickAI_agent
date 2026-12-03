@@ -270,8 +270,37 @@ export interface BrowserPreviewItem {
 }
 
 export interface SendMessagePayload {
+  threadId?: string
+  workspaceDir?: string
   text: string
   attachments?: ChatAttachment[]
+  seedMessages?: ChatMessage[]
+}
+
+export interface SetSessionMessagesPayload {
+  threadId?: string
+  workspaceDir?: string
+  messages: ChatMessage[]
+  forceAbort?: boolean
+}
+
+export interface SessionThreadRuntimeSnapshot {
+  threadId: string
+  messages: ChatMessage[]
+  tokenStats: TokenUsageStats
+  isBusy: boolean
+  busyStartedAt: number | null
+  pendingApproval: ToolCallItem | null
+}
+
+export interface GetSessionStateResult {
+  threadId?: string
+  messages: ChatMessage[]
+  tokenStats: TokenUsageStats
+  isBusy?: boolean
+  busyStartedAt?: number | null
+  pendingApproval?: ToolCallItem | null
+  activeThreads?: Record<string, SessionThreadRuntimeSnapshot>
 }
 
 export interface ChatMessage {
@@ -481,6 +510,7 @@ export interface StreamUpdatePayload {
     | 'agent_status'
     | 'side_chat_delta'
     | 'knowledge_docs_updated'
+  threadId?: string
   messages?: ChatMessage[]
   streamingMessageId?: string
   contentDelta?: string

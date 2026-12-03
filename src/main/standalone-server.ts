@@ -14,8 +14,7 @@ import { ConfigStore, MODEL_PRESETS } from './store/ConfigStore'
 import { maskSensitiveSecrets } from '../shared/secretMasker'
 import { OpenAICompatibleClient } from './llm/OpenAIClient'
 import { ToolRegistry } from './tools/ToolRegistry'
-import { CompactPipeline } from './context/CompactPipeline'
-import { QueryEngine } from './engine/QueryEngine'
+import { QueryEngineRegistry } from './engine/QueryEngineRegistry'
 import { SystemPromptBuilder } from './engine/SystemPromptBuilder'
 import { WorktreeManager } from './coordinator/WorktreeManager'
 import { SwarmCoordinator } from './coordinator/SwarmCoordinator'
@@ -39,7 +38,6 @@ const defaultWorkspace = process.cwd()
 const configStore = new ConfigStore(defaultWorkspace)
 const llmClient = new OpenAICompatibleClient()
 const toolRegistry = new ToolRegistry()
-const compactPipeline = new CompactPipeline(llmClient)
 const worktreeManager = new WorktreeManager()
 
 const sseClients = new Set<http.ServerResponse>()
@@ -70,11 +68,10 @@ const swarmCoordinator = new SwarmCoordinator(
 
 let sideChatAbortController: AbortController | null = null
 
-const queryEngine = new QueryEngine(
+const queryEngine = new QueryEngineRegistry(
   configStore,
   llmClient,
   toolRegistry,
-  compactPipeline,
   broadcastToRenderer,
   async (goal: string) => {
     const cfg = configStore.getConfig()
@@ -270,10 +267,7 @@ async function handleRpc(channel: string, arg: any): Promise<any> {
     case IPC_CHANNELS.PARSE_DATA_ATTACHMENT:
       return AttachmentParser.parseDataPayload(arg)
     case IPC_CHANNELS.GET_SESSION_STATE:
-      return {
-        messages: queryEngine.getMessages(),
-        tokenStats: queryEngine.getTokenStats()
-      }
+      return queryEngine.getSessionState(typeof arg === 'string' ? arg : undefined)
     case IPC_CHANNELS.SEND_MESSAGE:
       queryEngine
         .sendUserMessage(
@@ -282,19 +276,21 @@ async function handleRpc(channel: string, arg: any): Promise<any> {
         .catch(console.error)
       return { ok: true }
     case IPC_CHANNELS.ABORT_GENERATION:
-      queryEngine.abort()
+      queryEngine.abort(typeof arg === 'string' ? arg : undefined)
       return { ok: true }
     case IPC_CHANNELS.CLEAR_SESSION:
-      queryEngine.clearSession()
+      queryEngine.clearSession(arg)
       return { ok: true }
     case IPC_CHANNELS.SET_SESSION_MESSAGES:
       queryEngine.setMessages(arg)
       return { ok: true }
     case IPC_CHANNELS.RESOLVE_TOOL_APPROVAL:
-      queryEngine.resolveApproval(arg.toolCallId, arg.decision)
+      queryEngine.resolveApproval(arg.toolCallId, arg.decision, arg.threadId)
       return { ok: true }
     case IPC_CHANNELS.TRIGGER_COMPACT: {
-      const summary = await queryEngine.triggerManualCompact()
+      const summary = await queryEngine.triggerManualCompact(
+        typeof arg === 'string' ? arg : undefined
+      )
       return { ok: true, summary }
     }
     case IPC_CHANNELS.GET_SWARM_STATE:

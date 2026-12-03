@@ -342,13 +342,19 @@ export class OpenAICompatibleClient {
         req.on('error', (err) => {
           clearWatchdogs()
           params.signal?.removeEventListener('abort', onAbort)
-          if (params.signal?.aborted || err.name === 'AbortError' || err.message?.includes('abort')) {
+          const isUserAbort = Boolean(params.signal?.aborted) || err.name === 'AbortError'
+          if (isUserAbort) {
             const abortErr = new Error('The user aborted a request.')
             abortErr.name = 'AbortError'
             safeReject(abortErr)
             return
           }
-          safeReject(new Error(`LLM 网络请求失败: ${err.message}`))
+          const errCode = (err as NodeJS.ErrnoException).code
+          const detail =
+            err.message === 'aborted'
+              ? `${errCode || 'ECONNRESET'} (上游连接提前断开)`
+              : err.message
+          safeReject(new Error(`LLM 网络请求失败: ${detail}`))
         })
 
         req.on('response', (res) => {
@@ -825,13 +831,44 @@ export class OpenAICompatibleClient {
           stream.on('error', (err) => {
             clearWatchdogs()
             params.signal?.removeEventListener('abort', onAbort)
-            if (params.signal?.aborted || err.name === 'AbortError' || err.message?.includes('abort')) {
+            const isUserAbort = Boolean(params.signal?.aborted) || err.name === 'AbortError'
+            if (isUserAbort) {
               const abortErr = new Error('The user aborted a request.')
               abortErr.name = 'AbortError'
               safeReject(abortErr)
               return
             }
-            safeReject(new Error(`LLM 数据流解析异常: ${err.message}`))
+            // Relay compatibility: some OpenAI-compatible gateways close TCP immediately after `[DONE]`
+            // or `finish_reason` without sending the final chunked-transfer `0\r\n\r\n` terminator.
+            if (sawDoneOrFinish && (fullContent || fullReasoning || toolCallMap.size > 0)) {
+              if (thinkProbeBuf) {
+                const rem = thinkProbeBuf
+                thinkProbeBuf = ''
+                thinkPhase = 'normal'
+                emitContent(rem)
+              }
+              if (thinkCloseBuf) {
+                const rem = thinkCloseBuf
+                thinkCloseBuf = ''
+                emitReasoning(rem)
+              }
+              const assembledToolCalls = Array.from(toolCallMap.entries())
+                .sort((a, b) => a[0] - b[0])
+                .map(([, val]) => val)
+                .filter((tc) => tc.name.trim().length > 0)
+              safeResolve({
+                content: fullContent,
+                reasoningContent: fullReasoning,
+                toolCalls: assembledToolCalls
+              })
+              return
+            }
+            const errCode = (err as NodeJS.ErrnoException).code
+            const detail =
+              err.message === 'aborted'
+                ? `${errCode || 'ECONNRESET'} (上游连接提前断开)`
+                : err.message
+            safeReject(new Error(`LLM 数据流解析异常: ${detail}`))
           })
         })
 

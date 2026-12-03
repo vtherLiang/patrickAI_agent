@@ -584,6 +584,7 @@ export const WorkbenchView: React.FC = () => {
     terminalLogs,
     isInspectorOpen,
     setInspectorOpen,
+    isQuickLauncherOpen,
     sendMessage,
     abortGeneration,
     resolveApproval,
@@ -1184,8 +1185,8 @@ export const WorkbenchView: React.FC = () => {
   // Global keyboard shortcuts matching OpenAI Codex & Claude Code (`Esc`, `⌘N`, `⌘O`)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
-      if (e.isComposing || e.keyCode === 229) return
-      if (e.key === 'Escape' && isBusy) {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return
+      if (e.key === 'Escape' && isBusy && !isQuickLauncherOpen && !modeMenuOpen) {
         abortGeneration()
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'n') {
         // Only trigger new chat thread when on chat view to prevent interrupting document reading
@@ -1202,7 +1203,15 @@ export const WorkbenchView: React.FC = () => {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isBusy, abortGeneration, createNewThread, addProjectFolder, workbenchSubView])
+  }, [
+    isBusy,
+    isQuickLauncherOpen,
+    modeMenuOpen,
+    abortGeneration,
+    createNewThread,
+    addProjectFolder,
+    workbenchSubView
+  ])
 
   const readFileAsDataUrl = (file: File): Promise<string> =>
     new Promise((resolve, reject) => {
@@ -2330,7 +2339,7 @@ export const WorkbenchView: React.FC = () => {
 
                 {isBusy ? (
                   <button
-                    onClick={abortGeneration}
+                    onClick={() => void abortGeneration()}
                     title="停止生成 (Esc)"
                     className="apple-press w-8 h-8 rounded-full bg-[#FF3B30] hover:bg-[#E0352B] text-white flex items-center justify-center shadow-[0_2px_10px_rgba(255,59,48,0.3)]"
                   >

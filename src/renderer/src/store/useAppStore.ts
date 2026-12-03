@@ -11,6 +11,7 @@ import {
   ChatMessage,
   DreamLogEntry,
   FileTreeNode,
+  GetSessionStateResult,
   GitStatusSummary,
   InspectorTab,
   InstalledBrowserInfo,
@@ -45,6 +46,73 @@ export interface TerminalLogLine {
   text: string
   stream: 'stdout' | 'stderr'
   timestamp: number
+}
+
+export interface ThreadRuntimeState {
+  isBusy: boolean
+  busyStartedAt: number | null
+  liveOutputTokens: number
+  pendingApproval: ToolCallItem | null
+  tokenStats: TokenUsageStats
+  terminalLogs: TerminalLogLine[]
+}
+
+const DEFAULT_TOKEN_STATS: TokenUsageStats = {
+  currentTokens: 0,
+  maxTokens: 200000,
+  usageRatio: 0,
+  microCompactedCount: 0,
+  autoCompactedCount: 0,
+  totalSavedTokens: 0
+}
+
+function createDefaultThreadRuntime(tokenStats?: TokenUsageStats): ThreadRuntimeState {
+  return {
+    isBusy: false,
+    busyStartedAt: null,
+    liveOutputTokens: 0,
+    pendingApproval: null,
+    tokenStats: tokenStats || { ...DEFAULT_TOKEN_STATS },
+    terminalLogs: []
+  }
+}
+
+function applyStreamingDeltaToMessages(
+  messages: ChatMessage[],
+  payload: {
+    streamingMessageId?: string
+    contentDelta?: string
+    reasoningDelta?: string
+    thinkingFinished?: boolean
+    thinkingDurationMs?: number
+    toolCalling?: boolean
+  }
+): ChatMessage[] {
+  if (!payload.streamingMessageId) return messages
+  const shouldStopThinking = Boolean(
+    payload.contentDelta || payload.thinkingFinished || payload.toolCalling
+  )
+  let changed = false
+  const next = messages.map((m) => {
+    if (m.id !== payload.streamingMessageId || m.interrupted) return m
+    changed = true
+    return {
+      ...m,
+      content: m.content + (payload.contentDelta || ''),
+      isThinkingStreaming:
+        shouldStopThinking || Boolean(m.content) ? false : m.isThinkingStreaming,
+      thinkingDurationMs:
+        (shouldStopThinking || Boolean(m.content)) &&
+        m.isThinkingStreaming &&
+        !m.thinkingDurationMs
+          ? payload.thinkingDurationMs || Math.max(200, Date.now() - m.timestamp)
+          : payload.thinkingDurationMs && !m.thinkingDurationMs
+            ? payload.thinkingDurationMs
+            : m.thinkingDurationMs,
+      reasoningContent: (m.reasoningContent || '') + (payload.reasoningDelta || '') || undefined
+    }
+  })
+  return changed ? next : messages
 }
 
 export interface CodexThread {
@@ -641,6 +709,7 @@ interface AppState {
   // Codex Left Sidebar State (Feature A)
   threads: CodexThread[]
   activeThreadId: string
+  threadRuntimes: Record<string, ThreadRuntimeState>
   threadDrafts: Record<string, ThreadDraft>
   isLeftSidebarOpen: boolean
   skills: AgentSkillItem[]
@@ -786,7 +855,7 @@ interface AppState {
 
   // Direction A Actions
   sendMessage: (text: string, attachments?: ChatAttachment[]) => Promise<void>
-  abortGeneration: () => Promise<void>
+  abortGeneration: (threadId?: string) => Promise<void>
   clearSession: () => Promise<void>
   resolveApproval: (
     toolCallId: string,
@@ -875,6 +944,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   threads: initialSavedThreads,
   activeThreadId: initialSavedThreads[0]?.id || 'thread_initial',
+  threadRuntimes: {},
   threadDrafts: loadSavedDrafts(),
   isLeftSidebarOpen: true,
   skills: [],
@@ -1906,7 +1976,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         () => window.claudeDesktop?.getConfig?.(),
         { config: null, presets: [] }
       ),
-      safeBridgeCall(
+      safeBridgeCall<GetSessionStateResult>(
         () => window.claudeDesktop?.getSessionState?.(),
         { messages: [] as ChatMessage[], tokenStats: defaultTokenStats }
       ),
@@ -1953,24 +2023,71 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     const activeId = initialThreads[0].id
+    const initialRuntimes: Record<string, ThreadRuntimeState> = {}
 
-    if (sessionState.messages && sessionState.messages.length > 0) {
-      const sanitizedSessionMessages = sanitizeRestoredMessages(sessionState.messages)
+    if (sessionState.activeThreads) {
+      for (const [tid, rt] of Object.entries(sessionState.activeThreads)) {
+        initialRuntimes[tid] = {
+          isBusy: Boolean(rt.isBusy),
+          busyStartedAt: rt.busyStartedAt ?? null,
+          liveOutputTokens: 0,
+          pendingApproval: rt.pendingApproval ?? null,
+          tokenStats: rt.tokenStats || defaultTokenStats,
+          terminalLogs: []
+        }
+        const idx = initialThreads.findIndex((t) => t.id === tid)
+        if (idx !== -1 && rt.messages && rt.messages.length > 0) {
+          const msgs = rt.isBusy ? rt.messages : sanitizeRestoredMessages(rt.messages)
+          initialThreads[idx] = deriveThreadMeta(
+            initialThreads[idx],
+            msgs,
+            Boolean(rt.isBusy),
+            Boolean(rt.pendingApproval)
+          )
+        }
+      }
+    }
+
+    if (!initialRuntimes[activeId] && sessionState.messages && sessionState.messages.length > 0) {
+      const activeBusy = Boolean(sessionState.isBusy)
+      const activeApproval = sessionState.pendingApproval ?? null
+      const activeMsgs = activeBusy
+        ? sessionState.messages
+        : sanitizeRestoredMessages(sessionState.messages)
+      initialRuntimes[activeId] = {
+        isBusy: activeBusy,
+        busyStartedAt: sessionState.busyStartedAt ?? null,
+        liveOutputTokens: 0,
+        pendingApproval: activeApproval,
+        tokenStats: sessionState.tokenStats || defaultTokenStats,
+        terminalLogs: []
+      }
       initialThreads[0] = deriveThreadMeta(
         initialThreads[0],
-        sanitizedSessionMessages,
-        false,
-        false
+        activeMsgs,
+        activeBusy,
+        Boolean(activeApproval)
       )
     } else if (
+      !initialRuntimes[activeId]?.isBusy &&
       initialThreads[0].messages.length > 0 &&
       typeof window.claudeDesktop?.setSessionMessages === 'function'
     ) {
       await safeBridgeCall(
-        () => window.claudeDesktop.setSessionMessages(initialThreads[0].messages),
+        () =>
+          window.claudeDesktop.setSessionMessages({
+            threadId: activeId,
+            workspaceDir: initialThreads[0].workspaceDir || workspaceDir,
+            messages: initialThreads[0].messages,
+            forceAbort: false
+          }),
         { ok: false }
       )
     }
+
+    const activeInitialRuntime =
+      initialRuntimes[activeId] ||
+      createDefaultThreadRuntime(sessionState.tokenStats || defaultTokenStats)
 
     set({
       config: config
@@ -1984,7 +2101,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       messages: initialThreads[0].messages,
       threads: initialThreads,
       activeThreadId: activeId,
-      tokenStats: sessionState.tokenStats || defaultTokenStats,
+      threadRuntimes: initialRuntimes,
+      isBusy: activeInitialRuntime.isBusy,
+      busyStartedAt: activeInitialRuntime.busyStartedAt,
+      liveOutputTokens: activeInitialRuntime.liveOutputTokens,
+      pendingApproval: activeInitialRuntime.pendingApproval,
+      tokenStats: activeInitialRuntime.tokenStats,
       swarmState,
       memoryMarkdown: memoryState.memoryMarkdown || '',
       memoryNodes: memoryState.memoryNodes || [],
@@ -1998,17 +2120,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       knowledgeStorageDir: kbState?.storageDir || ''
     })
 
-    const syncActiveThreadSnapshot = (): void => {
-      const state = get()
-      const updatedThreads = state.threads.map((t) =>
-        t.id === state.activeThreadId
-          ? deriveThreadMeta(t, state.messages, state.isBusy, Boolean(state.pendingApproval))
-          : t
-      )
-      set({ threads: updatedThreads })
-      persistThreads(updatedThreads)
-    }
-
     if (activeStreamUnsubscribe) {
       activeStreamUnsubscribe()
       activeStreamUnsubscribe = null
@@ -2017,13 +2128,50 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (typeof window.claudeDesktop?.onStreamUpdate === 'function') {
       activeStreamUnsubscribe = window.claudeDesktop.onStreamUpdate((payload) => {
       if (payload.type === 'messages_updated') {
-        set((state) => ({
-          messages: payload.messages || state.messages,
-          tokenStats: payload.tokenStats || state.tokenStats
-        }))
-        syncActiveThreadSnapshot()
-        get().refreshFileTree()
-        get().refreshGitStatus()
+        let nextThreadsToPersist: CodexThread[] | null = null
+        let isActiveUpdate = false
+        set((state) => {
+          const targetId = payload.threadId || state.activeThreadId
+          const isTargetActive = targetId === state.activeThreadId
+          isActiveUpdate = isTargetActive
+          const prevRt = state.threadRuntimes[targetId] || createDefaultThreadRuntime(state.tokenStats)
+          const nextTokenStats = payload.tokenStats || prevRt.tokenStats
+          const nextRt: ThreadRuntimeState = {
+            ...prevRt,
+            tokenStats: nextTokenStats
+          }
+          const updatedThreads = state.threads.map((t) => {
+            if (t.id !== targetId) return t
+            const nextMsgs = payload.messages || (isTargetActive ? state.messages : t.messages)
+            return deriveThreadMeta(
+              t,
+              nextMsgs,
+              nextRt.isBusy,
+              Boolean(nextRt.pendingApproval)
+            )
+          })
+          nextThreadsToPersist = updatedThreads
+          return {
+            threads: updatedThreads,
+            threadRuntimes: {
+              ...state.threadRuntimes,
+              [targetId]: nextRt
+            },
+            ...(isTargetActive
+              ? {
+                  messages: payload.messages || state.messages,
+                  tokenStats: nextTokenStats
+                }
+              : {})
+          }
+        })
+        if (nextThreadsToPersist) {
+          persistThreads(nextThreadsToPersist)
+        }
+        if (isActiveUpdate) {
+          get().refreshFileTree()
+          get().refreshGitStatus()
+        }
       } else if (payload.type === 'streaming_delta' && payload.streamingMessageId) {
         const deltaChars =
           (payload.contentDelta?.length || 0) + (payload.reasoningDelta?.length || 0)
@@ -2033,52 +2181,110 @@ export const useAppStore = create<AppState>((set, get) => ({
             : deltaChars > 0
               ? Math.max(1, Math.ceil(deltaChars * 0.35))
               : 0
-        const shouldStopThinking = Boolean(
-          payload.contentDelta || payload.thinkingFinished || payload.toolCalling
-        )
 
-        set((state) => ({
-          liveOutputTokens:
+        set((state) => {
+          const targetId = payload.threadId || state.activeThreadId
+          const isTargetActive = targetId === state.activeThreadId
+          const prevRt = state.threadRuntimes[targetId] || createDefaultThreadRuntime()
+          const nextLiveTokens =
             typeof payload.usageOutputTokens === 'number' && payload.usageOutputTokens > 0
-              ? Math.max(state.liveOutputTokens, payload.usageOutputTokens)
-              : state.liveOutputTokens + estimatedDeltaTokens,
-          messages: state.messages.map((m) =>
-            m.id === payload.streamingMessageId && !m.interrupted
-              ? {
-                  ...m,
-                  content: m.content + (payload.contentDelta || ''),
-                  isThinkingStreaming:
-                    shouldStopThinking || Boolean(m.content) ? false : m.isThinkingStreaming,
-                  thinkingDurationMs:
-                    (shouldStopThinking || Boolean(m.content)) &&
-                    m.isThinkingStreaming &&
-                    !m.thinkingDurationMs
-                      ? payload.thinkingDurationMs || Math.max(200, Date.now() - m.timestamp)
-                      : payload.thinkingDurationMs && !m.thinkingDurationMs
-                        ? payload.thinkingDurationMs
-                        : m.thinkingDurationMs,
-                  reasoningContent:
-                    (m.reasoningContent || '') + (payload.reasoningDelta || '') || undefined
-                }
-              : m
-          )
-        }))
-      } else if (payload.type === 'tool_approval_required') {
-        set({ pendingApproval: payload.pendingApproval || null })
-        syncActiveThreadSnapshot()
-      } else if (payload.type === 'terminal_output' && payload.terminalLine) {
-        set((state) => ({
-          terminalLogs: [
-            ...state.terminalLogs.slice(-240),
-            {
-              id: `term_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-              commandId: payload.terminalLine!.commandId,
-              text: maskSensitiveSecrets(payload.terminalLine!.text),
-              stream: payload.terminalLine!.stream,
-              timestamp: Date.now()
+              ? Math.max(prevRt.liveOutputTokens, payload.usageOutputTokens)
+              : prevRt.liveOutputTokens + estimatedDeltaTokens
+          const nextRt: ThreadRuntimeState = {
+            ...prevRt,
+            liveOutputTokens: nextLiveTokens
+          }
+
+          if (isTargetActive) {
+            const nextMessages = applyStreamingDeltaToMessages(state.messages, payload)
+            return {
+              liveOutputTokens: nextLiveTokens,
+              messages: nextMessages,
+              threadRuntimes: {
+                ...state.threadRuntimes,
+                [targetId]: nextRt
+              }
             }
-          ]
-        }))
+          }
+
+          const updatedThreads = state.threads.map((t) =>
+            t.id === targetId
+              ? { ...t, messages: applyStreamingDeltaToMessages(t.messages, payload) }
+              : t
+          )
+          return {
+            threads: updatedThreads,
+            threadRuntimes: {
+              ...state.threadRuntimes,
+              [targetId]: nextRt
+            }
+          }
+        })
+      } else if (payload.type === 'tool_approval_required') {
+        let nextThreadsToPersist: CodexThread[] | null = null
+        set((state) => {
+          const targetId = payload.threadId || state.activeThreadId
+          const isTargetActive = targetId === state.activeThreadId
+          const prevRt = state.threadRuntimes[targetId] || createDefaultThreadRuntime()
+          const approval = payload.pendingApproval || null
+          const nextRt: ThreadRuntimeState = {
+            ...prevRt,
+            pendingApproval: approval
+          }
+          let targetTitle = '后台对话'
+          const updatedThreads = state.threads.map((t) => {
+            if (t.id !== targetId) return t
+            targetTitle = t.title || targetTitle
+            const msgs = isTargetActive ? state.messages : t.messages
+            return deriveThreadMeta(t, msgs, nextRt.isBusy, Boolean(approval))
+          })
+          nextThreadsToPersist = updatedThreads
+          return {
+            threads: updatedThreads,
+            threadRuntimes: {
+              ...state.threadRuntimes,
+              [targetId]: nextRt
+            },
+            ...(isTargetActive
+              ? { pendingApproval: approval }
+              : approval
+                ? {
+                    toastNotification: {
+                      title: '后台对话等待工具审批',
+                      body: `「${targetTitle}」请求执行 ${approval.name}，点击左侧线程即可审批`,
+                      timestamp: Date.now()
+                    }
+                  }
+                : {})
+          }
+        })
+        if (nextThreadsToPersist) {
+          persistThreads(nextThreadsToPersist)
+        }
+      } else if (payload.type === 'terminal_output' && payload.terminalLine) {
+        const entry: TerminalLogLine = {
+          id: `term_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          commandId: payload.terminalLine.commandId,
+          text: maskSensitiveSecrets(payload.terminalLine.text),
+          stream: payload.terminalLine.stream,
+          timestamp: Date.now()
+        }
+        set((state) => {
+          const targetId = payload.threadId || state.activeThreadId
+          const isTargetActive = targetId === state.activeThreadId
+          const prevRt = state.threadRuntimes[targetId] || createDefaultThreadRuntime()
+          const nextLogs = [...prevRt.terminalLogs.slice(-240), entry]
+          return {
+            threadRuntimes: {
+              ...state.threadRuntimes,
+              [targetId]: {
+                ...prevRt,
+                terminalLogs: nextLogs
+              }
+            },
+            ...(isTargetActive ? { terminalLogs: nextLogs } : {})
+          }
+        })
       } else if (payload.type === 'side_chat_delta') {
         const rawContent =
           typeof payload.contentDelta === 'string'
@@ -2133,7 +2339,21 @@ export const useAppStore = create<AppState>((set, get) => ({
           return { sideChatMessages: msgs, threads: nextThreads, isSideChatExpired: false }
         })
       } else if (payload.type === 'token_stats' && payload.tokenStats) {
-        set({ tokenStats: payload.tokenStats })
+        set((state) => {
+          const targetId = payload.threadId || state.activeThreadId
+          const isTargetActive = targetId === state.activeThreadId
+          const prevRt = state.threadRuntimes[targetId] || createDefaultThreadRuntime()
+          return {
+            threadRuntimes: {
+              ...state.threadRuntimes,
+              [targetId]: {
+                ...prevRt,
+                tokenStats: payload.tokenStats!
+              }
+            },
+            ...(isTargetActive ? { tokenStats: payload.tokenStats } : {})
+          }
+        })
       } else if (payload.type === 'swarm_updated' && payload.swarmState) {
         set({ swarmState: payload.swarmState })
       } else if (payload.type === 'dream_updated') {
@@ -2166,13 +2386,66 @@ export const useAppStore = create<AppState>((set, get) => ({
         set({ toastNotification: payload.notification })
       } else if (payload.type === 'agent_status') {
         const busy = Boolean(payload.isBusy)
-        set((state) => ({
-          isBusy: busy,
-          busyStartedAt: busy ? state.busyStartedAt || Date.now() : null,
-          liveOutputTokens: busy ? (state.isBusy ? state.liveOutputTokens : 0) : 0,
-          messages: !busy ? sanitizeRestoredMessages(state.messages) : state.messages
-        }))
-        syncActiveThreadSnapshot()
+        let nextThreadsToPersist: CodexThread[] | null = null
+        set((state) => {
+          const targetId = payload.threadId || state.activeThreadId
+          const isTargetActive = targetId === state.activeThreadId
+          const prevRt = state.threadRuntimes[targetId] || createDefaultThreadRuntime(state.tokenStats)
+          const wasBackgroundBusy = !isTargetActive && prevRt.isBusy && !busy
+          const nextBusyStartedAt = busy ? prevRt.busyStartedAt || Date.now() : null
+          const nextLiveTokens = busy ? (prevRt.isBusy ? prevRt.liveOutputTokens : 0) : 0
+          const nextApproval = busy ? prevRt.pendingApproval : null
+          const nextRt: ThreadRuntimeState = {
+            ...prevRt,
+            isBusy: busy,
+            busyStartedAt: nextBusyStartedAt,
+            liveOutputTokens: nextLiveTokens,
+            pendingApproval: nextApproval
+          }
+
+          let completedTitle = ''
+          let nextActiveMessages = state.messages
+          if (isTargetActive && !busy) {
+            nextActiveMessages = sanitizeRestoredMessages(state.messages)
+          }
+
+          const updatedThreads = state.threads.map((t) => {
+            if (t.id !== targetId) return t
+            completedTitle = t.title || '新任务线程'
+            const baseMsgs = isTargetActive ? nextActiveMessages : t.messages
+            const finalMsgs = !busy ? sanitizeRestoredMessages(baseMsgs) : baseMsgs
+            return deriveThreadMeta(t, finalMsgs, busy, Boolean(nextApproval))
+          })
+          nextThreadsToPersist = updatedThreads
+
+          return {
+            threads: updatedThreads,
+            threadRuntimes: {
+              ...state.threadRuntimes,
+              [targetId]: nextRt
+            },
+            ...(isTargetActive
+              ? {
+                  isBusy: busy,
+                  busyStartedAt: nextBusyStartedAt,
+                  liveOutputTokens: nextLiveTokens,
+                  pendingApproval: nextApproval,
+                  messages: nextActiveMessages
+                }
+              : wasBackgroundBusy && completedTitle
+                ? {
+                    toastNotification: {
+                      title: '后台对话任务已完成',
+                      body: `「${completedTitle}」已生成完毕，点击左侧线程即可查看`,
+                      timestamp: Date.now()
+                    }
+                  }
+                : {})
+          }
+        })
+        if (nextThreadsToPersist) {
+          persistThreads(nextThreadsToPersist)
+        }
       }
       })
     }
@@ -2220,13 +2493,43 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   clearTerminalLogs: () => {
-    set({ terminalLogs: [] })
+    set((state) => {
+      const prevRt = state.threadRuntimes[state.activeThreadId]
+      return {
+        terminalLogs: [],
+        ...(prevRt
+          ? {
+              threadRuntimes: {
+                ...state.threadRuntimes,
+                [state.activeThreadId]: {
+                  ...prevRt,
+                  terminalLogs: []
+                }
+              }
+            }
+          : {})
+      }
+    })
   },
 
   updateConfig: async (partial) => {
     const updated = await window.claudeDesktop.updateConfig(partial)
-    const sessionState = await window.claudeDesktop.getSessionState()
-    set({ config: updated, tokenStats: sessionState.tokenStats })
+    const activeId = get().activeThreadId
+    const sessionState = await window.claudeDesktop.getSessionState(activeId)
+    set((state) => {
+      const prevRt = state.threadRuntimes[activeId] || createDefaultThreadRuntime()
+      return {
+        config: updated,
+        tokenStats: sessionState.tokenStats,
+        threadRuntimes: {
+          ...state.threadRuntimes,
+          [activeId]: {
+            ...prevRt,
+            tokenStats: sessionState.tokenStats
+          }
+        }
+      }
+    })
   },
 
   switchProvider: async (providerId: string, model?: string) => {
@@ -2429,18 +2732,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     const currentActiveId = get().activeThreadId
     const currentSideOpen = get().isSideChatOpen
     const currentMessages = get().messages
-    const updatedThreads = get().threads.map((t) =>
-      t.id === currentActiveId
-        ? {
-            ...t,
-            isSideChatOpen: currentSideOpen,
-            messages: sanitizeRestoredMessages(
-              currentMessages.length > 0 ? currentMessages : t.messages
-            ),
-            status: t.status === 'running' ? ('idle' as const) : t.status
-          }
-        : t
-    )
+    const departingRt =
+      get().threadRuntimes[currentActiveId] || createDefaultThreadRuntime(get().tokenStats)
+    const departingIsRunning = Boolean(departingRt.isBusy || get().isBusy)
+    const departingHasApproval = Boolean(departingRt.pendingApproval || get().pendingApproval)
+
+    const updatedThreads = get().threads.map((t) => {
+      if (t.id !== currentActiveId) return t
+      const rawMsgs = currentMessages.length > 0 ? currentMessages : t.messages
+      const savedMsgs = departingIsRunning ? rawMsgs : sanitizeRestoredMessages(rawMsgs)
+      return deriveThreadMeta(
+        { ...t, isSideChatOpen: currentSideOpen },
+        savedMsgs,
+        departingIsRunning,
+        departingHasApproval
+      )
+    })
 
     const newThread: CodexThread = {
       id: `thread_${Date.now()}`,
@@ -2456,11 +2763,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       updatedAt: Date.now(),
       toolCount: 0
     }
+    const freshRuntime = createDefaultThreadRuntime()
     const nextThreads = [newThread, ...updatedThreads]
     persistWorkbenchSubView('chat')
-    set({
+    set((state) => ({
       threads: nextThreads,
       activeThreadId: newThread.id,
+      threadRuntimes: {
+        ...state.threadRuntimes,
+        [newThread.id]: freshRuntime
+      },
       messages: [],
       sideChatMessages: [],
       isSideChatExpired: false,
@@ -2470,42 +2782,53 @@ export const useAppStore = create<AppState>((set, get) => ({
       busyStartedAt: null,
       liveOutputTokens: 0,
       pendingApproval: null,
+      tokenStats: freshRuntime.tokenStats,
       terminalLogs: [],
       workbenchSubView: 'chat'
-    })
+    }))
     persistThreads(nextThreads)
 
-    await window.claudeDesktop.clearSession()
+    // Register the new active thread on backend WITHOUT aborting any running background threads!
+    await window.claudeDesktop.setSessionMessages({
+      threadId: newThread.id,
+      workspaceDir: targetDir,
+      messages: [],
+      forceAbort: false
+    })
   },
 
   switchThread: async (threadId) => {
     const state = get()
-    // First, save current active thread's side chat open state and freeze any active streaming state if leaving
+    // Save departing thread's snapshot while keeping any active background execution untouched!
     const currentId = state.activeThreadId
     const currentSideOpen = state.isSideChatOpen
     const isSwitchingAway = threadId !== currentId
-    const baseThreads = state.threads.map((t) =>
-      t.id === currentId
-        ? {
-            ...t,
-            isSideChatOpen: currentSideOpen,
-            ...(isSwitchingAway
-              ? {
-                  messages: sanitizeRestoredMessages(
-                    state.messages.length > 0 ? state.messages : t.messages
-                  ),
-                  status: t.status === 'running' ? ('idle' as const) : t.status
-                }
-              : {})
-          }
-        : t
-    )
+    const departingRt =
+      state.threadRuntimes[currentId] || createDefaultThreadRuntime(state.tokenStats)
+    const departingIsRunning = Boolean(departingRt.isBusy || state.isBusy)
+    const departingHasApproval = Boolean(departingRt.pendingApproval || state.pendingApproval)
+
+    const baseThreads = state.threads.map((t) => {
+      if (t.id !== currentId) return t
+      if (!isSwitchingAway) {
+        return { ...t, isSideChatOpen: currentSideOpen }
+      }
+      const rawMsgs = state.messages.length > 0 ? state.messages : t.messages
+      const savedMsgs = departingIsRunning ? rawMsgs : sanitizeRestoredMessages(rawMsgs)
+      return deriveThreadMeta(
+        { ...t, isSideChatOpen: currentSideOpen },
+        savedMsgs,
+        departingIsRunning,
+        departingHasApproval
+      )
+    })
 
     let target = baseThreads.find((t) => t.id === threadId)
     if (!target) return
 
     target = sanitizeThreadSideChat(target)
-    if (isSwitchingAway) {
+    const targetRt = state.threadRuntimes[target.id] || createDefaultThreadRuntime()
+    if (isSwitchingAway && !targetRt.isBusy) {
       target = {
         ...target,
         messages: sanitizeRestoredMessages(target.messages)
@@ -2514,8 +2837,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const nextThreads = baseThreads.map((t) => (t.id === target!.id ? target! : t))
     const shouldOpenSideChat = Boolean(target.isSideChatOpen)
 
-    // Update Zustand activeThreadId & threads BEFORE IPC session sync so incoming
-    // `messages_updated` / `agent_status` events never overwrite the departing thread!
+    // Update Zustand activeThreadId, threads & restored per-thread runtime BEFORE IPC sync
     set({
       threads: nextThreads,
       activeThreadId: target.id,
@@ -2524,8 +2846,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       isSideChatExpired: Boolean(target.sideChatExpired),
       isSideChatOpen: shouldOpenSideChat,
       isSideChatMode: shouldOpenSideChat,
-      ...(isSwitchingAway ? { isBusy: false, busyStartedAt: null, liveOutputTokens: 0 } : {}),
-      pendingApproval: null,
+      ...(isSwitchingAway
+        ? {
+            isBusy: targetRt.isBusy,
+            busyStartedAt: targetRt.busyStartedAt,
+            liveOutputTokens: targetRt.liveOutputTokens,
+            pendingApproval: targetRt.pendingApproval,
+            tokenStats: targetRt.tokenStats,
+            terminalLogs: targetRt.terminalLogs
+          }
+        : {}),
       workbenchSubView: 'chat'
     })
     persistWorkbenchSubView('chat')
@@ -2536,7 +2866,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     if (isSwitchingAway) {
-      await window.claudeDesktop.setSessionMessages(target.messages)
+      await window.claudeDesktop.setSessionMessages({
+        threadId: target.id,
+        workspaceDir: target.workspaceDir,
+        messages: target.messages,
+        forceAbort: false
+      })
     }
   },
 
@@ -2567,12 +2902,19 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ threadDrafts: nextDrafts })
       persistThreadDrafts(nextDrafts)
     }
+    const nextRuntimes = { ...state.threadRuntimes }
+    delete nextRuntimes[threadId]
+
+    // Abort and remove only the archived thread's backend engine
+    await window.claudeDesktop.clearSession({ threadId, remove: true })
+
     const remaining = state.threads.filter((t) => t.id !== threadId)
     if (remaining.length === 0) {
+      const targetDir = state.config?.workspaceDir || ''
       const fresh: CodexThread = {
         id: `thread_${Date.now()}`,
         title: '新任务线程',
-        workspaceDir: state.config?.workspaceDir || '',
+        workspaceDir: targetDir,
         messages: [],
         sideChatMessages: [],
         sideChatUpdatedAt: undefined,
@@ -2583,9 +2925,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         updatedAt: Date.now(),
         toolCount: 0
       }
+      const freshRt = createDefaultThreadRuntime()
       set({
         threads: [fresh],
         activeThreadId: fresh.id,
+        threadRuntimes: { ...nextRuntimes, [fresh.id]: freshRt },
         messages: [],
         sideChatMessages: [],
         isSideChatExpired: false,
@@ -2594,41 +2938,59 @@ export const useAppStore = create<AppState>((set, get) => ({
         isBusy: false,
         busyStartedAt: null,
         liveOutputTokens: 0,
-        pendingApproval: null
+        pendingApproval: null,
+        tokenStats: freshRt.tokenStats,
+        terminalLogs: []
       })
       persistThreads([fresh])
-      await window.claudeDesktop.clearSession()
+      await window.claudeDesktop.setSessionMessages({
+        threadId: fresh.id,
+        workspaceDir: targetDir,
+        messages: [],
+        forceAbort: false
+      })
       return
     }
 
     if (state.activeThreadId === threadId) {
       let nextActive = sanitizeThreadSideChat(remaining[0])
-      nextActive = {
-        ...nextActive,
-        messages: sanitizeRestoredMessages(nextActive.messages)
+      const nextRt = nextRuntimes[nextActive.id] || createDefaultThreadRuntime()
+      if (!nextRt.isBusy) {
+        nextActive = {
+          ...nextActive,
+          messages: sanitizeRestoredMessages(nextActive.messages)
+        }
       }
       const nextRemaining = remaining.map((t) => (t.id === nextActive.id ? nextActive : t))
       const nextSideOpen = Boolean(nextActive.isSideChatOpen)
       set({
         threads: nextRemaining,
         activeThreadId: nextActive.id,
+        threadRuntimes: nextRuntimes,
         messages: nextActive.messages,
         sideChatMessages: nextActive.sideChatMessages || [],
         isSideChatExpired: Boolean(nextActive.sideChatExpired),
         isSideChatOpen: nextSideOpen,
         isSideChatMode: nextSideOpen,
-        isBusy: false,
-        busyStartedAt: null,
-        liveOutputTokens: 0,
-        pendingApproval: null
+        isBusy: nextRt.isBusy,
+        busyStartedAt: nextRt.busyStartedAt,
+        liveOutputTokens: nextRt.liveOutputTokens,
+        pendingApproval: nextRt.pendingApproval,
+        tokenStats: nextRt.tokenStats,
+        terminalLogs: nextRt.terminalLogs
       })
       persistThreads(nextRemaining)
       if (nextActive.workspaceDir && nextActive.workspaceDir !== state.config?.workspaceDir) {
         await get().switchProjectFolder(nextActive.workspaceDir)
       }
-      await window.claudeDesktop.setSessionMessages(nextActive.messages)
+      await window.claudeDesktop.setSessionMessages({
+        threadId: nextActive.id,
+        workspaceDir: nextActive.workspaceDir,
+        messages: nextActive.messages,
+        forceAbort: false
+      })
     } else {
-      set({ threads: remaining })
+      set({ threads: remaining, threadRuntimes: nextRuntimes })
       persistThreads(remaining)
     }
   },
@@ -2640,9 +3002,22 @@ export const useAppStore = create<AppState>((set, get) => ({
 
     const currentId = state.activeThreadId
     const currentSideOpen = state.isSideChatOpen
-    const baseThreads = state.threads.map((t) =>
-      t.id === currentId ? { ...t, isSideChatOpen: currentSideOpen } : t
-    )
+    const departingRt =
+      state.threadRuntimes[currentId] || createDefaultThreadRuntime(state.tokenStats)
+    const departingIsRunning = Boolean(departingRt.isBusy || state.isBusy)
+    const departingHasApproval = Boolean(departingRt.pendingApproval || state.pendingApproval)
+
+    const baseThreads = state.threads.map((t) => {
+      if (t.id !== currentId) return t
+      const rawMsgs = state.messages.length > 0 ? state.messages : t.messages
+      const savedMsgs = departingIsRunning ? rawMsgs : sanitizeRestoredMessages(rawMsgs)
+      return deriveThreadMeta(
+        { ...t, isSideChatOpen: currentSideOpen },
+        savedMsgs,
+        departingIsRunning,
+        departingHasApproval
+      )
+    })
 
     const cleanId = rawId.replace(/^turn_/, '')
     let msgIdx = state.messages.findIndex((m) => m.id === cleanId || m.id === rawId)
@@ -2673,35 +3048,50 @@ export const useAppStore = create<AppState>((set, get) => ({
       sideChatUpdatedAt: undefined,
       sideChatExpired: false,
       isSideChatOpen: false,
-      status: 'idle',
+      status: branchedMessages.length > 0 ? 'completed' : 'idle',
       pinned: false,
       updatedAt: Date.now(),
       toolCount: branchedMessages.reduce((sum, m) => sum + (m.toolCalls?.length || 0), 0)
     }
 
+    const branchRt = createDefaultThreadRuntime()
     const nextThreads = [newThread, ...baseThreads]
     // 1. Immediately switch store state so subsequent updates target the new branch thread
-    set({
+    set((s) => ({
       threads: nextThreads,
       activeThreadId: newThread.id,
+      threadRuntimes: {
+        ...s.threadRuntimes,
+        [newThread.id]: branchRt
+      },
       messages: branchedMessages,
       sideChatMessages: [],
       isSideChatExpired: false,
       isSideChatOpen: false,
       isSideChatMode: false,
+      isBusy: false,
+      busyStartedAt: null,
+      liveOutputTokens: 0,
       pendingApproval: null,
+      tokenStats: branchRt.tokenStats,
+      terminalLogs: [],
       workbenchSubView: 'chat',
       toastNotification: {
         title: '已创建对话分支',
         body: `保留了此节点前共 ${branchedMessages.length} 条完整上下文`,
         timestamp: Date.now()
       }
-    })
+    }))
     persistWorkbenchSubView('chat')
     persistThreads(nextThreads)
 
-    // 2. Sync branched messages to backend session
-    await window.claudeDesktop.setSessionMessages(branchedMessages)
+    // 2. Sync branched messages to the new branch thread's backend engine without interrupting source thread
+    await window.claudeDesktop.setSessionMessages({
+      threadId: newThread.id,
+      workspaceDir: currentThread.workspaceDir,
+      messages: branchedMessages,
+      forceAbort: false
+    })
   },
 
   rollbackToMessage: async (messageId?: string) => {
@@ -2728,6 +3118,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     if (targetIdx === -1) return
+    const activeId = state.activeThreadId
+    const activeThread = state.threads.find((t) => t.id === activeId)
     const targetMsg = state.messages[targetIdx]
     const remainingMessages = state.messages.slice(0, targetIdx)
     const targetAttachments =
@@ -2735,31 +3127,47 @@ export const useAppStore = create<AppState>((set, get) => ({
         ? targetMsg.attachments.map((att) => ({ ...att }))
         : []
 
-    await window.claudeDesktop.setSessionMessages(remainingMessages)
+    await window.claudeDesktop.setSessionMessages({
+      threadId: activeId,
+      workspaceDir: activeThread?.workspaceDir || state.config?.workspaceDir,
+      messages: remainingMessages,
+      forceAbort: true
+    })
     const nextThreads = state.threads.map((t) =>
-      t.id === state.activeThreadId
-        ? deriveThreadMeta(t, remainingMessages, false, false)
-        : t
+      t.id === activeId ? deriveThreadMeta(t, remainingMessages, false, false) : t
     )
     persistThreads(nextThreads)
     persistWorkbenchSubView('chat')
-    set({
-      threads: nextThreads,
-      messages: remainingMessages,
-      draftComposerText: targetMsg.content || '',
-      draftComposerAttachments: targetAttachments,
-      isBusy: false,
-      busyStartedAt: null,
-      liveOutputTokens: 0,
-      pendingApproval: null,
-      workbenchSubView: 'chat',
-      toastNotification: {
-        title: '已回退上一条输入',
-        body:
-          targetAttachments.length > 0
-            ? `已恢复发送内容与 ${targetAttachments.length} 个附件至输入框，可直接修改重新发送`
-            : '上一次发送的内容已恢复至编辑框，可直接修改重新发送',
-        timestamp: Date.now()
+    set((s) => {
+      const prevRt = s.threadRuntimes[activeId] || createDefaultThreadRuntime()
+      return {
+        threads: nextThreads,
+        threadRuntimes: {
+          ...s.threadRuntimes,
+          [activeId]: {
+            ...prevRt,
+            isBusy: false,
+            busyStartedAt: null,
+            liveOutputTokens: 0,
+            pendingApproval: null
+          }
+        },
+        messages: remainingMessages,
+        draftComposerText: targetMsg.content || '',
+        draftComposerAttachments: targetAttachments,
+        isBusy: false,
+        busyStartedAt: null,
+        liveOutputTokens: 0,
+        pendingApproval: null,
+        workbenchSubView: 'chat',
+        toastNotification: {
+          title: '已回退上一条输入',
+          body:
+            targetAttachments.length > 0
+              ? `已恢复发送内容与 ${targetAttachments.length} 个附件至输入框，可直接修改重新发送`
+              : '上一次发送的内容已恢复至编辑框，可直接修改重新发送',
+          timestamp: Date.now()
+        }
       }
     })
   },
@@ -2842,33 +3250,78 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   sendMessage: async (text, attachments) => {
-    if (attachments && attachments.length > 0) {
-      await window.claudeDesktop.sendMessage({ text, attachments })
-    } else {
-      await window.claudeDesktop.sendMessage(text)
-    }
+    const state = get()
+    const threadId = state.activeThreadId
+    const activeThread = state.threads.find((t) => t.id === threadId)
+    const workspaceDir = activeThread?.workspaceDir || state.config?.workspaceDir || ''
+    const seedMessages = state.messages.length > 0 ? state.messages : undefined
+    await window.claudeDesktop.sendMessage({
+      threadId,
+      workspaceDir,
+      text,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      ...(seedMessages ? { seedMessages } : {})
+    })
   },
 
-  abortGeneration: async () => {
-    // Immediate optimistic update (0ms latency): stop thinking streaming & cancel busy state immediately
-    set((state) => ({
-      isBusy: false,
-      busyStartedAt: null,
-      liveOutputTokens: 0,
-      pendingApproval: null,
-      messages: state.messages.map((m) =>
-        m.isThinkingStreaming || (!m.content && m.reasoningContent && !m.thinkingDurationMs)
+  abortGeneration: async (targetThreadId?: string) => {
+    const threadId =
+      typeof targetThreadId === 'string' && targetThreadId.trim()
+        ? targetThreadId.trim()
+        : get().activeThreadId
+    // Immediate optimistic update (0ms latency) scoped strictly to `threadId`
+    let nextThreadsToPersist: CodexThread[] | null = null
+    set((state) => {
+      const isTargetActive = threadId === state.activeThreadId
+      const markInterrupted = (msgs: ChatMessage[]): ChatMessage[] =>
+        msgs.map((m) =>
+          m.isThinkingStreaming || (!m.content && m.reasoningContent && !m.thinkingDurationMs)
+            ? {
+                ...m,
+                isThinkingStreaming: false,
+                thinkingDurationMs: m.thinkingDurationMs || Math.max(200, Date.now() - m.timestamp),
+                interrupted: true
+              }
+            : m
+        )
+
+      const prevRt = state.threadRuntimes[threadId] || createDefaultThreadRuntime()
+      const nextActiveMsgs = isTargetActive ? markInterrupted(state.messages) : state.messages
+      const updatedThreads = state.threads.map((t) => {
+        if (t.id !== threadId) return t
+        const nextMsgs = isTargetActive ? nextActiveMsgs : markInterrupted(t.messages)
+        return deriveThreadMeta(t, nextMsgs, false, false)
+      })
+      nextThreadsToPersist = updatedThreads
+
+      return {
+        threads: updatedThreads,
+        threadRuntimes: {
+          ...state.threadRuntimes,
+          [threadId]: {
+            ...prevRt,
+            isBusy: false,
+            busyStartedAt: null,
+            liveOutputTokens: 0,
+            pendingApproval: null
+          }
+        },
+        ...(isTargetActive
           ? {
-              ...m,
-              isThinkingStreaming: false,
-              thinkingDurationMs: m.thinkingDurationMs || Math.max(200, Date.now() - m.timestamp),
-              interrupted: true
+              isBusy: false,
+              busyStartedAt: null,
+              liveOutputTokens: 0,
+              pendingApproval: null,
+              messages: nextActiveMsgs
             }
-          : m
-      )
-    }))
+          : {})
+      }
+    })
+    if (nextThreadsToPersist) {
+      persistThreads(nextThreadsToPersist)
+    }
     try {
-      await window.claudeDesktop.abortGeneration()
+      await window.claudeDesktop.abortGeneration(threadId)
     } catch (e) {
       console.warn('Failed to invoke abortGeneration:', e)
     }
@@ -2879,12 +3332,29 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   resolveApproval: async (toolCallId, decision) => {
-    set({ pendingApproval: null })
-    await window.claudeDesktop.resolveToolApproval({ toolCallId, decision })
+    const activeId = get().activeThreadId
+    set((state) => {
+      const prevRt = state.threadRuntimes[activeId] || createDefaultThreadRuntime()
+      const updatedThreads = state.threads.map((t) =>
+        t.id === activeId ? deriveThreadMeta(t, state.messages, prevRt.isBusy, false) : t
+      )
+      return {
+        pendingApproval: null,
+        threads: updatedThreads,
+        threadRuntimes: {
+          ...state.threadRuntimes,
+          [activeId]: {
+            ...prevRt,
+            pendingApproval: null
+          }
+        }
+      }
+    })
+    await window.claudeDesktop.resolveToolApproval({ threadId: activeId, toolCallId, decision })
   },
 
   triggerCompact: async () => {
-    await window.claudeDesktop.triggerCompact()
+    await window.claudeDesktop.triggerCompact(get().activeThreadId)
   },
 
   startSwarm: async (goal, useWorktree) => {

@@ -32,7 +32,9 @@ import { HierarchicalMemoryEngine } from '../memory/HierarchicalMemoryEngine'
 export class QueryEngine {
   private messages: ChatMessage[] = []
   private isBusy = false
+  private busyStartedAt: number | null = null
   private abortController: AbortController | null = null
+  private emitUpdate: (payload: StreamUpdatePayload) => void
   private pendingApprovals = new Map<
     string,
     {
@@ -52,19 +54,75 @@ export class QueryEngine {
     private llmClient: OpenAICompatibleClient,
     private toolRegistry: ToolRegistry,
     private compactPipeline: CompactPipeline,
-    private emitUpdate: (payload: StreamUpdatePayload) => void,
+    rawEmitUpdate: (payload: StreamUpdatePayload) => void,
     private onSwarmDelegation?: (goal: string) => Promise<string>,
     private skillManager?: SkillManager,
     private mcpManager?: McpManager,
-    private memoryEngine?: HierarchicalMemoryEngine
-  ) {}
+    private memoryEngine?: HierarchicalMemoryEngine,
+    private threadId = 'thread_initial',
+    private workspaceDirOverride?: string
+  ) {
+    this.emitUpdate = (payload: StreamUpdatePayload) => {
+      rawEmitUpdate({
+        ...payload,
+        threadId: payload.threadId || this.threadId
+      })
+    }
+  }
+
+  getThreadId(): string {
+    return this.threadId
+  }
+
+  getIsBusy(): boolean {
+    return this.isBusy
+  }
+
+  getBusyStartedAt(): number | null {
+    return this.busyStartedAt
+  }
+
+  getPendingApproval(): ToolCallItem | null {
+    for (const item of this.pendingApprovals.values()) {
+      return item.toolCall
+    }
+    return null
+  }
+
+  hasPendingApproval(toolCallId: string): boolean {
+    return this.pendingApprovals.has(toolCallId)
+  }
+
+  setWorkspaceDir(dir?: string): void {
+    if (dir && dir.trim()) {
+      this.workspaceDirOverride = dir.trim()
+    }
+  }
+
+  getEffectiveWorkspaceDir(fallbackDir?: string): string {
+    return (
+      (this.workspaceDirOverride && this.workspaceDirOverride.trim()) ||
+      fallbackDir ||
+      this.configStore.getConfig().workspaceDir
+    )
+  }
 
   getMessages(): ChatMessage[] {
     return [...this.messages]
   }
 
-  setMessages(nextMessages: ChatMessage[]): void {
-    this.abort(false)
+  setMessages(
+    nextMessages: ChatMessage[],
+    options?: { emitState?: boolean; forceAbort?: boolean }
+  ): void {
+    const emitState = options?.emitState ?? true
+    const forceAbort = options?.forceAbort ?? true
+    if (this.isBusy && !forceAbort) {
+      return
+    }
+    if (this.isBusy || this.abortController) {
+      this.abort(false)
+    }
     const now = Date.now()
     this.messages = Array.isArray(nextMessages)
       ? nextMessages.map((msg) => {
@@ -93,7 +151,9 @@ export class QueryEngine {
         })
       : []
     this.compactPipeline.resetSessionState()
-    this.emitFullState()
+    if (emitState) {
+      this.emitFullState()
+    }
   }
 
   getTokenStats(): TokenUsageStats {
@@ -167,13 +227,18 @@ export class QueryEngine {
 
   async triggerManualCompact(): Promise<string> {
     const cfg = this.configStore.getConfig()
+    const effectiveWorkspaceDir = this.getEffectiveWorkspaceDir(cfg.workspaceDir)
+    const effectiveCfg = { ...cfg, workspaceDir: effectiveWorkspaceDir }
     this.messages = this.compactPipeline.runMicroCompact(this.messages, {
       keepRecentCount: 2,
-      workspaceDir: cfg.workspaceDir,
+      workspaceDir: effectiveWorkspaceDir,
       activeGoal: '手动触发紧凑压缩',
       prunedToolCallIds: this.prunedToolCallIds
     })
-    const { messages, summaryText } = await this.compactPipeline.runAutoCompact(this.messages, cfg)
+    const { messages, summaryText } = await this.compactPipeline.runAutoCompact(
+      this.messages,
+      effectiveCfg
+    )
     this.messages = messages
     this.emitFullState()
     return summaryText
@@ -194,6 +259,20 @@ export class QueryEngine {
     const rawText = typeof input === 'string' ? input : input?.text || ''
     const attachments: ChatAttachment[] =
       typeof input === 'object' && Array.isArray(input?.attachments) ? input.attachments : []
+
+    if (typeof input === 'object' && input !== null) {
+      if (input.workspaceDir) {
+        this.setWorkspaceDir(input.workspaceDir)
+      }
+      if (
+        !this.isBusy &&
+        this.messages.length === 0 &&
+        Array.isArray(input.seedMessages) &&
+        input.seedMessages.length > 0
+      ) {
+        this.setMessages(input.seedMessages, { emitState: false, forceAbort: false })
+      }
+    }
 
     const cleanText = rawText.trim()
     if ((!cleanText && attachments.length === 0) || this.isBusy) return
@@ -232,6 +311,7 @@ export class QueryEngine {
     this.emitFullState()
 
     const cfg = this.configStore.getConfig()
+    const initialWorkspaceDir = this.getEffectiveWorkspaceDir(cfg.workspaceDir)
 
     // 0. Automatic L1-L5 Hierarchical Memory Search & Recall Callback before every inquiry!
     const recalledMemories: RecalledMemoryItem[] = this.memoryEngine
@@ -244,7 +324,7 @@ export class QueryEngine {
       return
     }
 
-    this.compactPipeline.loadAconRulesFromWorkspace(cfg.workspaceDir)
+    this.compactPipeline.loadAconRulesFromWorkspace(initialWorkspaceDir)
     this.setBusy(true)
     this.abortController = new AbortController()
 
@@ -265,7 +345,7 @@ export class QueryEngine {
       // Keeps all message prefixes 100% immutable during intra-turn tool loops to maximize API Prompt Cache hits.
       this.messages = this.compactPipeline.runMicroCompact(this.messages, {
         keepRecentCount: 8,
-        workspaceDir: cfg.workspaceDir,
+        workspaceDir: initialWorkspaceDir,
         activeGoal: promptQuery,
         prunedToolCallIds: this.prunedToolCallIds
       })
@@ -273,7 +353,11 @@ export class QueryEngine {
       const maxTurns = 20
       let turnsRemaining = maxTurns
       while (turnsRemaining-- > 0) {
-        const currentCfg = this.configStore.getConfig()
+        const rawCurrentCfg = this.configStore.getConfig()
+        const currentCfg = {
+          ...rawCurrentCfg,
+          workspaceDir: this.getEffectiveWorkspaceDir(rawCurrentCfg.workspaceDir)
+        }
         const permissionMode = currentCfg.permissionMode || 'default'
 
         // 2. Check Layer 2 AutoCompact threshold
@@ -418,7 +502,11 @@ export class QueryEngine {
             continue
           }
 
-          const latestCfg = this.configStore.getConfig()
+          const rawLatestCfg = this.configStore.getConfig()
+          const latestCfg = {
+            ...rawLatestCfg,
+            workspaceDir: this.getEffectiveWorkspaceDir(rawLatestCfg.workspaceDir)
+          }
           const latestMode = latestCfg.permissionMode || 'default'
 
           if (latestMode === 'plan' && regTool.permissionLevel !== 'readonly') {
@@ -578,7 +666,11 @@ export class QueryEngine {
       // (a) 本轮执行过工具，但最后一条消息带工具调用或正文为空；
       // (b) 未调用工具，但模型仅输出了思考过程 (reasoningContent) 却未交付最终正文；
       // (c) 未调用工具且思考与正文均为空（例如中转站/模型因 tools 参数静默返回空流）。
-      const currentCfgForSynth = this.configStore.getConfig()
+      const rawCfgForSynth = this.configStore.getConfig()
+      const currentCfgForSynth = {
+        ...rawCfgForSynth,
+        workspaceDir: this.getEffectiveWorkspaceDir(rawCfgForSynth.workspaceDir)
+      }
       const hasFinalProse = Boolean(
         lastAssistantMsg &&
           !(lastAssistantMsg.toolCalls && lastAssistantMsg.toolCalls.length > 0) &&
@@ -715,9 +807,7 @@ export class QueryEngine {
           }
         } catch (err) {
           const isSynthAbort =
-            this.abortController.signal.aborted ||
-            (err as Error).name === 'AbortError' ||
-            (err as Error).message?.includes('abort')
+            Boolean(this.abortController?.signal.aborted) || (err as Error).name === 'AbortError'
           if (isSynthAbort) {
             throw err
           }
@@ -764,9 +854,7 @@ export class QueryEngine {
       }
     } catch (err) {
       const isAbort =
-        (err as Error).name === 'AbortError' ||
-        (err as Error).message?.includes('aborted') ||
-        (err as Error).message?.includes('abort')
+        Boolean(this.abortController?.signal.aborted) || (err as Error).name === 'AbortError'
 
       if (lastAssistantMsg) {
         if (lastAssistantMsg.isThinkingStreaming) {
@@ -825,7 +913,8 @@ export class QueryEngine {
   ): Promise<void> {
     this.setBusy(true)
     this.abortController = new AbortController()
-    const cfg = this.configStore.getConfig()
+    const rawCfg = this.configStore.getConfig()
+    const cfg = { ...rawCfg, workspaceDir: this.getEffectiveWorkspaceDir(rawCfg.workspaceDir) }
     const mode = cfg.permissionMode || 'default'
 
     const asstId = `demo_${Date.now()}`
@@ -1382,6 +1471,7 @@ export class QueryEngine {
 
   private setBusy(busy: boolean): void {
     this.isBusy = busy
+    this.busyStartedAt = busy ? this.busyStartedAt || Date.now() : null
     this.emitUpdate({ type: 'agent_status', isBusy: busy })
   }
 

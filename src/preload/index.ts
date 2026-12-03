@@ -10,6 +10,7 @@ import {
   ExportDocumentPayload,
   ExportDocumentResult,
   FileTreeNode,
+  GetSessionStateResult,
   GitStatusSummary,
   InstalledBrowserInfo,
   ImportKnowledgeDocPayload,
@@ -25,11 +26,11 @@ import {
   RecalledMemoryItem,
   SaveKnowledgePdfPayload,
   SendMessagePayload,
+  SetSessionMessagesPayload,
   SkillUsageExample,
   StreamUpdatePayload,
   SwarmRunState,
-  TestProviderResult,
-  TokenUsageStats
+  TestProviderResult
 } from '@shared/types'
 
 export interface InstallSkillPayload {
@@ -99,16 +100,19 @@ export interface ClaudeDesktopBridge {
   probeMcpServer: (serverId: string) => Promise<McpServerItem[]>
 
   // Direction A: Workbench & QueryEngine
-  getSessionState: () => Promise<{ messages: ChatMessage[]; tokenStats: TokenUsageStats }>
+  getSessionState: (threadId?: string) => Promise<GetSessionStateResult>
   sendMessage: (input: string | SendMessagePayload) => Promise<{ ok: boolean }>
-  abortGeneration: () => Promise<{ ok: boolean }>
-  clearSession: () => Promise<{ ok: boolean }>
-  setSessionMessages: (messages: ChatMessage[]) => Promise<{ ok: boolean }>
+  abortGeneration: (threadId?: string) => Promise<{ ok: boolean }>
+  clearSession: (arg?: string | { threadId?: string; remove?: boolean }) => Promise<{ ok: boolean }>
+  setSessionMessages: (
+    payload: ChatMessage[] | SetSessionMessagesPayload
+  ) => Promise<{ ok: boolean }>
   resolveToolApproval: (payload: {
+    threadId?: string
     toolCallId: string
     decision: 'approve_once' | 'approve_session' | 'reject'
   }) => Promise<{ ok: boolean }>
-  triggerCompact: () => Promise<{ ok: boolean; summary: string }>
+  triggerCompact: (threadId?: string) => Promise<{ ok: boolean; summary: string }>
 
   // Direction B: Coordinator Swarm
   getSwarmState: () => Promise<SwarmRunState>
@@ -241,15 +245,15 @@ const api: ClaudeDesktopBridge = {
   deleteMcpServer: (serverId) => ipcRenderer.invoke(IPC_CHANNELS.DELETE_MCP_SERVER, serverId),
   probeMcpServer: (serverId) => ipcRenderer.invoke(IPC_CHANNELS.PROBE_MCP_SERVER, serverId),
 
-  getSessionState: () => ipcRenderer.invoke(IPC_CHANNELS.GET_SESSION_STATE),
+  getSessionState: (threadId) => ipcRenderer.invoke(IPC_CHANNELS.GET_SESSION_STATE, threadId),
   sendMessage: (input) => ipcRenderer.invoke(IPC_CHANNELS.SEND_MESSAGE, input),
-  abortGeneration: () => ipcRenderer.invoke(IPC_CHANNELS.ABORT_GENERATION),
-  clearSession: () => ipcRenderer.invoke(IPC_CHANNELS.CLEAR_SESSION),
-  setSessionMessages: (messages) =>
-    ipcRenderer.invoke(IPC_CHANNELS.SET_SESSION_MESSAGES, messages),
+  abortGeneration: (threadId) => ipcRenderer.invoke(IPC_CHANNELS.ABORT_GENERATION, threadId),
+  clearSession: (arg) => ipcRenderer.invoke(IPC_CHANNELS.CLEAR_SESSION, arg),
+  setSessionMessages: (payload) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SET_SESSION_MESSAGES, payload),
   resolveToolApproval: (payload) =>
     ipcRenderer.invoke(IPC_CHANNELS.RESOLVE_TOOL_APPROVAL, payload),
-  triggerCompact: () => ipcRenderer.invoke(IPC_CHANNELS.TRIGGER_COMPACT),
+  triggerCompact: (threadId) => ipcRenderer.invoke(IPC_CHANNELS.TRIGGER_COMPACT, threadId),
 
   getSwarmState: () => ipcRenderer.invoke(IPC_CHANNELS.GET_SWARM_STATE),
   startSwarm: (payload) => ipcRenderer.invoke(IPC_CHANNELS.START_SWARM, payload),

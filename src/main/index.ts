@@ -34,8 +34,7 @@ import { ConfigStore, MODEL_PRESETS } from './store/ConfigStore'
 import { maskSensitiveSecrets } from '@shared/secretMasker'
 import { OpenAICompatibleClient, OpenAIMessagePayload } from './llm/OpenAIClient'
 import { ToolRegistry } from './tools/ToolRegistry'
-import { CompactPipeline } from './context/CompactPipeline'
-import { QueryEngine } from './engine/QueryEngine'
+import { QueryEngineRegistry } from './engine/QueryEngineRegistry'
 import { SystemPromptBuilder } from './engine/SystemPromptBuilder'
 import { WorktreeManager } from './coordinator/WorktreeManager'
 import { SwarmCoordinator } from './coordinator/SwarmCoordinator'
@@ -95,7 +94,6 @@ const defaultWorkspace = resolveDefaultWorkspace()
 const configStore = new ConfigStore(defaultWorkspace)
 const llmClient = new OpenAICompatibleClient()
 const toolRegistry = new ToolRegistry()
-const compactPipeline = new CompactPipeline(llmClient)
 const worktreeManager = new WorktreeManager()
 
 function broadcastToRenderer(payload: StreamUpdatePayload): void {
@@ -130,11 +128,10 @@ const swarmCoordinator = new SwarmCoordinator(
   broadcastToRenderer
 )
 
-const queryEngine = new QueryEngine(
+const queryEngine = new QueryEngineRegistry(
   configStore,
   llmClient,
   toolRegistry,
-  compactPipeline,
   broadcastToRenderer,
   async (goal: string) => {
     const cfg = configStore.getConfig()
@@ -765,11 +762,10 @@ function registerIpcHandlers(): void {
     }
   )
 
-  // Direction A: QueryEngine & Chat
-  ipcMain.handle(IPC_CHANNELS.GET_SESSION_STATE, () => ({
-    messages: queryEngine.getMessages(),
-    tokenStats: queryEngine.getTokenStats()
-  }))
+  // Direction A: QueryEngine & Chat (Multi-Thread Parallel Registry)
+  ipcMain.handle(IPC_CHANNELS.GET_SESSION_STATE, (_e, threadId?: string) =>
+    queryEngine.getSessionState(threadId)
+  )
 
   ipcMain.handle(
     IPC_CHANNELS.SEND_MESSAGE,
@@ -779,18 +775,21 @@ function registerIpcHandlers(): void {
     }
   )
 
-  ipcMain.handle(IPC_CHANNELS.ABORT_GENERATION, () => {
-    queryEngine.abort()
+  ipcMain.handle(IPC_CHANNELS.ABORT_GENERATION, (_e, threadId?: string) => {
+    queryEngine.abort(threadId)
     return { ok: true }
   })
 
-  ipcMain.handle(IPC_CHANNELS.CLEAR_SESSION, () => {
-    queryEngine.clearSession()
-    return { ok: true }
-  })
+  ipcMain.handle(
+    IPC_CHANNELS.CLEAR_SESSION,
+    (_e, arg?: string | { threadId?: string; remove?: boolean }) => {
+      queryEngine.clearSession(arg)
+      return { ok: true }
+    }
+  )
 
-  ipcMain.handle(IPC_CHANNELS.SET_SESSION_MESSAGES, (_e, msgs) => {
-    queryEngine.setMessages(msgs)
+  ipcMain.handle(IPC_CHANNELS.SET_SESSION_MESSAGES, (_e, payload) => {
+    queryEngine.setMessages(payload)
     return { ok: true }
   })
 
@@ -799,17 +798,18 @@ function registerIpcHandlers(): void {
     (
       _e,
       payload: {
+        threadId?: string
         toolCallId: string
         decision: 'approve_once' | 'approve_session' | 'reject'
       }
     ) => {
-      queryEngine.resolveApproval(payload.toolCallId, payload.decision)
+      queryEngine.resolveApproval(payload.toolCallId, payload.decision, payload.threadId)
       return { ok: true }
     }
   )
 
-  ipcMain.handle(IPC_CHANNELS.TRIGGER_COMPACT, async () => {
-    const summary = await queryEngine.triggerManualCompact()
+  ipcMain.handle(IPC_CHANNELS.TRIGGER_COMPACT, async (_e, threadId?: string) => {
+    const summary = await queryEngine.triggerManualCompact(threadId)
     return { ok: true, summary }
   })
 

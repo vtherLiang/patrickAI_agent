@@ -52,13 +52,13 @@ export function ensureDesktopBridge(): void {
       deleteMcpServer: (serverId) => invokeRpc(IPC_CHANNELS.DELETE_MCP_SERVER, serverId),
       probeMcpServer: (serverId) => invokeRpc(IPC_CHANNELS.PROBE_MCP_SERVER, serverId),
 
-      getSessionState: () => invokeRpc(IPC_CHANNELS.GET_SESSION_STATE),
+      getSessionState: (threadId) => invokeRpc(IPC_CHANNELS.GET_SESSION_STATE, threadId),
       sendMessage: (input) => invokeRpc(IPC_CHANNELS.SEND_MESSAGE, input),
-      abortGeneration: () => invokeRpc(IPC_CHANNELS.ABORT_GENERATION),
-      clearSession: () => invokeRpc(IPC_CHANNELS.CLEAR_SESSION),
-      setSessionMessages: (messages) => invokeRpc(IPC_CHANNELS.SET_SESSION_MESSAGES, messages),
+      abortGeneration: (threadId) => invokeRpc(IPC_CHANNELS.ABORT_GENERATION, threadId),
+      clearSession: (arg) => invokeRpc(IPC_CHANNELS.CLEAR_SESSION, arg),
+      setSessionMessages: (payload) => invokeRpc(IPC_CHANNELS.SET_SESSION_MESSAGES, payload),
       resolveToolApproval: (payload) => invokeRpc(IPC_CHANNELS.RESOLVE_TOOL_APPROVAL, payload),
-      triggerCompact: () => invokeRpc(IPC_CHANNELS.TRIGGER_COMPACT),
+      triggerCompact: (threadId) => invokeRpc(IPC_CHANNELS.TRIGGER_COMPACT, threadId),
 
       getSwarmState: () => invokeRpc(IPC_CHANNELS.GET_SWARM_STATE),
       startSwarm: (payload) => invokeRpc(IPC_CHANNELS.START_SWARM, payload),
