@@ -233,8 +233,16 @@ async function handleRpc(channel: string, arg: any): Promise<any> {
       return ptyTerminalManager.listSessions()
     case IPC_CHANNELS.THREADS_LOAD:
       return threadStore.loadThreads()
+    case IPC_CHANNELS.THREADS_LOAD_SUMMARIES:
+      return threadStore.loadThreadSummaries()
+    case IPC_CHANNELS.THREADS_GET:
+      return threadStore.getThread(String(arg || ''))
     case IPC_CHANNELS.THREADS_SAVE:
       return threadStore.saveThreads(Array.isArray(arg) ? arg : [])
+    case IPC_CHANNELS.THREADS_UPSERT:
+      return threadStore.upsertThreads(arg || {})
+    case IPC_CHANNELS.THREADS_DELETE:
+      return threadStore.deleteThread(String(arg || ''))
     case IPC_CHANNELS.GET_SKILLS:
       return skillManager.listSkills()
     case IPC_CHANNELS.TOGGLE_SKILL:

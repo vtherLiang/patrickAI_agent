@@ -64,7 +64,33 @@ export class QueryEngineRegistry {
     } else if (workspaceDir && workspaceDir.trim()) {
       engine.setWorkspaceDir(workspaceDir)
     }
+    this.pruneIdleEngines(id)
     return engine
+  }
+
+  hasActiveWork(): boolean {
+    for (const eng of this.engines.values()) {
+      if (eng.getIsBusy() || Boolean(eng.getPendingApproval())) {
+        return true
+      }
+    }
+    return false
+  }
+
+  pruneIdleEngines(keepId?: string, maxIdle = 4): void {
+    if (this.engines.size <= maxIdle + 2) return
+    const idleIds: string[] = []
+    for (const [tid, eng] of this.engines.entries()) {
+      if (tid === this.activeThreadId || tid === keepId) continue
+      if (eng.getIsBusy() || Boolean(eng.getPendingApproval())) continue
+      idleIds.push(tid)
+    }
+    while (idleIds.length > maxIdle) {
+      const oldestId = idleIds.shift()
+      if (oldestId) {
+        this.engines.delete(oldestId)
+      }
+    }
   }
 
   getActiveThreadId(): string {

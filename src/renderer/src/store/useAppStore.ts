@@ -120,6 +120,8 @@ export interface CodexThread {
   title: string
   workspaceDir: string
   messages: ChatMessage[]
+  messageCount?: number
+  messagesLoaded?: boolean
   sideChatMessages?: CodexSideChatMessage[]
   sideChatUpdatedAt?: number
   sideChatExpired?: boolean
@@ -407,10 +409,19 @@ const PERMISSION_MODES_ORDER: AgentPermissionMode[] = [
 ]
 
 function normalizeCodexThread(t: CodexThread, defaultWorkspace: string): CodexThread {
+  const sanitizedMsgs = sanitizeRestoredMessages(Array.isArray(t.messages) ? t.messages : [])
+  const isLoaded = t.messagesLoaded !== false
+  const count = isLoaded
+    ? sanitizedMsgs.length
+    : typeof t.messageCount === 'number'
+      ? t.messageCount
+      : sanitizedMsgs.length
   const threadWithDefaults: CodexThread = {
     ...t,
     workspaceDir: t.workspaceDir || defaultWorkspace,
-    messages: sanitizeRestoredMessages(Array.isArray(t.messages) ? t.messages : []),
+    messages: sanitizedMsgs,
+    messageCount: count,
+    messagesLoaded: isLoaded,
     sideChatMessages: Array.isArray(t.sideChatMessages) ? t.sideChatMessages : [],
     sideChatUpdatedAt: typeof t.sideChatUpdatedAt === 'number' ? t.sideChatUpdatedAt : undefined,
     sideChatExpired: Boolean(t.sideChatExpired),
@@ -425,6 +436,8 @@ function createInitialThread(defaultWorkspace: string): CodexThread {
     title: '新任务线程',
     workspaceDir: defaultWorkspace,
     messages: [],
+    messageCount: 0,
+    messagesLoaded: true,
     sideChatMessages: [],
     sideChatUpdatedAt: undefined,
     sideChatExpired: false,
@@ -436,10 +449,11 @@ function createInitialThread(defaultWorkspace: string): CodexThread {
 }
 
 function isPlaceholderInitialThread(t: CodexThread): boolean {
+  const msgCount = typeof t.messageCount === 'number' ? t.messageCount : (t.messages?.length || 0)
   return (
     t.id === 'thread_initial' &&
     t.title === '新任务线程' &&
-    (!t.messages || t.messages.length === 0) &&
+    msgCount === 0 &&
     (!t.sideChatMessages || t.sideChatMessages.length === 0)
   )
 }
@@ -474,8 +488,8 @@ function mergeThreads(
       byId.set(normalized.id, normalized)
       return
     }
-    const existingMsgs = existing.messages.length
-    const nextMsgs = normalized.messages.length
+    const existingMsgs = existing.messageCount ?? existing.messages.length
+    const nextMsgs = normalized.messageCount ?? normalized.messages.length
     if (
       nextMsgs > existingMsgs ||
       (nextMsgs === existingMsgs && (normalized.updatedAt || 0) > (existing.updatedAt || 0))
@@ -500,14 +514,105 @@ function loadSavedThreads(defaultWorkspace: string): CodexThread[] {
 }
 
 let activeStreamUnsubscribe: (() => void) | null = null
+let activeQuickLauncherUnsubscribe: (() => void) | null = null
+let workspaceRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let diskPersistTimer: ReturnType<typeof setTimeout> | null = null
-let pendingDiskThreads: CodexThread[] | null = null
+let latestSwitchSeq = 0
+
+// Incremental persistence tracking: avoids full 60-thread IPC & synchronous localStorage JSON.stringify storms
+const prevPersistedById = new Map<string, CodexThread>()
+const pendingDirtyById = new Map<string, CodexThread>()
+const pendingDeletedIds = new Set<string>()
+let pendingOrderedIds: string[] | null = null
+let pendingFallbackFullThreads: CodexThread[] | null = null
+
+function hasDiskThreadBridge(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.claudeDesktop?.upsertThreads === 'function'
+  )
+}
+
+function clearLegacyThreadsLocalStorage(): void {
+  try {
+    localStorage.removeItem(THREADS_STORAGE_KEY)
+    localStorage.removeItem(LEGACY_THREADS_KEY)
+  } catch {
+    // ignore
+  }
+}
+
+function dehydrateInactiveThread(t: CodexThread): CodexThread {
+  if (
+    t.messagesLoaded === false &&
+    t.messages.length === 0 &&
+    (!t.sideChatMessages || t.sideChatMessages.length === 0)
+  ) {
+    return t
+  }
+  const count = typeof t.messageCount === 'number' ? t.messageCount : t.messages.length
+  return {
+    ...t,
+    messages: [],
+    sideChatMessages: [],
+    messageCount: count,
+    messagesLoaded: false
+  }
+}
+
+function compactInactiveThreadsForMemory(
+  threads: CodexThread[],
+  activeId: string,
+  runtimes: Record<string, ThreadRuntimeState>
+): CodexThread[] {
+  if (!hasDiskThreadBridge()) return threads
+  let changed = false
+  const next = threads.map((t) => {
+    const rt = runtimes[t.id]
+    if (t.id === activeId || rt?.isBusy || rt?.pendingApproval) {
+      return t
+    }
+    const dehydrated = dehydrateInactiveThread(t)
+    if (dehydrated !== t) {
+      changed = true
+      // Keep reference tracker aligned with dehydrated in-memory copy so we don't re-dirty unchanged threads
+      if (prevPersistedById.has(t.id)) {
+        prevPersistedById.set(t.id, dehydrated)
+      }
+    }
+    return dehydrated
+  })
+  return changed ? next : threads
+}
+
+function seedPersistedThreadRefs(threads: CodexThread[]): void {
+  prevPersistedById.clear()
+  for (const t of threads) {
+    prevPersistedById.set(t.id, t)
+  }
+}
+
+async function hydrateThreadIfNeeded(thread: CodexThread): Promise<CodexThread> {
+  if (thread.messagesLoaded !== false) {
+    return thread
+  }
+  if (typeof window !== 'undefined' && typeof window.claudeDesktop?.getThread === 'function') {
+    try {
+      const full = (await window.claudeDesktop.getThread(thread.id)) as CodexThread | null
+      if (full && typeof full === 'object') {
+        return normalizeCodexThread({ ...full, messagesLoaded: true }, thread.workspaceDir)
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return { ...thread, messagesLoaded: true }
+}
 
 function writeThreadsToLocalStorage(sliced: CodexThread[]): void {
   try {
     localStorage.setItem(THREADS_STORAGE_KEY, JSON.stringify(sliced))
   } catch {
-    // Quota fallback: strip bulky base64 `previewDataUrl` from older threads while preserving extractedText
     try {
       const compactThreads = sliced.map((t, idx) =>
         idx === 0
@@ -531,18 +636,53 @@ function writeThreadsToLocalStorage(sliced: CodexThread[]): void {
   }
 }
 
-async function flushThreadsToDiskNow(threads?: CodexThread[]): Promise<void> {
+async function flushThreadsToDiskNow(explicitFullThreads?: CodexThread[]): Promise<void> {
   if (diskPersistTimer) {
     clearTimeout(diskPersistTimer)
     diskPersistTimer = null
   }
-  const target = threads ? threads.slice(0, 60) : pendingDiskThreads
-  pendingDiskThreads = null
-  if (!target) return
+  if (explicitFullThreads) {
+    pendingDirtyById.clear()
+    pendingDeletedIds.clear()
+    pendingOrderedIds = null
+    pendingFallbackFullThreads = null
+    const sliced = explicitFullThreads.slice(0, 60)
+    seedPersistedThreadRefs(sliced)
+    try {
+      await window.claudeDesktop?.saveThreads?.(sliced)
+    } catch {
+      // ignore
+    }
+    return
+  }
+
+  if (hasDiskThreadBridge()) {
+    const dirtyThreads = Array.from(pendingDirtyById.values())
+    const deletedIds = Array.from(pendingDeletedIds.values())
+    const orderedIds = pendingOrderedIds
+    pendingDirtyById.clear()
+    pendingDeletedIds.clear()
+    pendingOrderedIds = null
+    if (dirtyThreads.length === 0 && deletedIds.length === 0 && !orderedIds) return
+    try {
+      await window.claudeDesktop.upsertThreads({
+        threads: dirtyThreads,
+        deletedIds: deletedIds.length > 0 ? deletedIds : undefined,
+        orderedIds: orderedIds || undefined
+      })
+    } catch {
+      // ignore disk persistence failures cleanly
+    }
+    return
+  }
+
+  const fallback = pendingFallbackFullThreads
+  pendingFallbackFullThreads = null
+  if (!fallback) return
   try {
-    await window.claudeDesktop?.saveThreads?.(target)
+    await window.claudeDesktop?.saveThreads?.(fallback)
   } catch {
-    // ignore disk persistence failures cleanly
+    // ignore
   }
 }
 
@@ -554,8 +694,38 @@ if (typeof window !== 'undefined') {
 
 function persistThreads(threads: CodexThread[]): void {
   const sliced = threads.slice(0, 60)
-  writeThreadsToLocalStorage(sliced)
-  pendingDiskThreads = sliced
+  if (!hasDiskThreadBridge()) {
+    writeThreadsToLocalStorage(sliced)
+    pendingFallbackFullThreads = sliced
+  } else {
+    const currentIds = new Set<string>()
+    let orderChanged = sliced.length !== prevPersistedById.size
+    let idx = 0
+    const prevKeysIter = prevPersistedById.keys()
+    for (const t of sliced) {
+      currentIds.add(t.id)
+      const prevKey = prevKeysIter.next().value
+      if (prevKey !== t.id) orderChanged = true
+      if (prevPersistedById.get(t.id) !== t) {
+        pendingDirtyById.set(t.id, t)
+        prevPersistedById.set(t.id, t)
+      }
+      idx++
+    }
+    void idx
+    for (const oldId of Array.from(prevPersistedById.keys())) {
+      if (!currentIds.has(oldId)) {
+        prevPersistedById.delete(oldId)
+        pendingDirtyById.delete(oldId)
+        pendingDeletedIds.add(oldId)
+        orderChanged = true
+      }
+    }
+    if (orderChanged || pendingDirtyById.size > 0 || pendingDeletedIds.size > 0) {
+      pendingOrderedIds = sliced.map((t) => t.id)
+    }
+  }
+
   if (diskPersistTimer) {
     clearTimeout(diskPersistTimer)
   }
@@ -681,6 +851,8 @@ function deriveThreadMeta(
     ...prev,
     title: title || '新任务线程',
     messages,
+    messageCount: messages.length,
+    messagesLoaded: true,
     toolCount,
     status,
     updatedAt: Date.now()
@@ -2001,7 +2173,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         () => window.claudeDesktop?.listKnowledgeDocs?.(),
         { storageDir: '', docs: [] as KnowledgeDocItem[] }
       ),
-      safeBridgeCall(() => window.claudeDesktop?.loadThreads?.(), [] as unknown[])
+      safeBridgeCall(
+        () =>
+          window.claudeDesktop?.loadThreadSummaries
+            ? window.claudeDesktop.loadThreadSummaries()
+            : window.claudeDesktop?.loadThreads?.(),
+        [] as unknown[]
+      )
     ])
 
     const config = configBundle.config
@@ -2011,15 +2189,33 @@ export const useAppStore = create<AppState>((set, get) => ({
       get().threads.find((t) => Boolean(t.workspaceDir))?.workspaceDir ||
       ''
 
-    const diskThreads = Array.isArray(diskThreadsRaw) ? (diskThreadsRaw as CodexThread[]) : []
+    const diskSummaryThreads = Array.isArray(diskThreadsRaw)
+      ? (diskThreadsRaw as CodexThread[])
+      : []
     const localThreads = loadLocalSavedThreads(workspaceDir)
-    const mergedThreads = mergeThreads(diskThreads, localThreads, workspaceDir)
-    const initialThreads =
-      mergedThreads.length > 0 ? mergedThreads : [createInitialThread(workspaceDir)]
+    let initialThreads: CodexThread[]
 
-    writeThreadsToLocalStorage(initialThreads)
-    if (localThreads.length > 0 || diskThreads.length !== initialThreads.length) {
-      void flushThreadsToDiskNow(initialThreads)
+    if (localThreads.length > 0 && hasDiskThreadBridge()) {
+      // One-time migration from legacy Origin-bound localStorage into ThreadStore, then free localStorage
+      const fullDiskRaw = await safeBridgeCall(
+        () => window.claudeDesktop?.loadThreads?.(),
+        diskSummaryThreads as unknown[]
+      )
+      const fullDisk = Array.isArray(fullDiskRaw) ? (fullDiskRaw as CodexThread[]) : []
+      const merged = mergeThreads(fullDisk, localThreads, workspaceDir)
+      initialThreads = merged.length > 0 ? merged : [createInitialThread(workspaceDir)]
+      await flushThreadsToDiskNow(initialThreads)
+      clearLegacyThreadsLocalStorage()
+    } else if (hasDiskThreadBridge()) {
+      const normalized = diskSummaryThreads
+        .filter((t) => Boolean(t && typeof t.id === 'string' && t.id))
+        .map((t) => normalizeCodexThread(t, workspaceDir))
+        .slice(0, 60)
+      initialThreads = normalized.length > 0 ? normalized : [createInitialThread(workspaceDir)]
+    } else {
+      const merged = mergeThreads(diskSummaryThreads, localThreads, workspaceDir)
+      initialThreads = merged.length > 0 ? merged : [createInitialThread(workspaceDir)]
+      writeThreadsToLocalStorage(initialThreads)
     }
 
     const activeId = initialThreads[0].id
@@ -2089,6 +2285,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       initialRuntimes[activeId] ||
       createDefaultThreadRuntime(sessionState.tokenStats || defaultTokenStats)
 
+    seedPersistedThreadRefs(initialThreads)
+    const memorySafeInitialThreads = compactInactiveThreadsForMemory(
+      initialThreads,
+      activeId,
+      initialRuntimes
+    )
+
     set({
       config: config
         ? {
@@ -2098,8 +2301,8 @@ export const useAppStore = create<AppState>((set, get) => ({
           }
         : get().config,
       presets,
-      messages: initialThreads[0].messages,
-      threads: initialThreads,
+      messages: memorySafeInitialThreads[0].messages,
+      threads: memorySafeInitialThreads,
       activeThreadId: activeId,
       threadRuntimes: initialRuntimes,
       isBusy: activeInitialRuntime.isBusy,
@@ -2169,8 +2372,14 @@ export const useAppStore = create<AppState>((set, get) => ({
           persistThreads(nextThreadsToPersist)
         }
         if (isActiveUpdate) {
-          get().refreshFileTree()
-          get().refreshGitStatus()
+          if (workspaceRefreshTimer) {
+            clearTimeout(workspaceRefreshTimer)
+          }
+          workspaceRefreshTimer = setTimeout(() => {
+            workspaceRefreshTimer = null
+            void get().refreshFileTree()
+            void get().refreshGitStatus()
+          }, 800)
         }
       } else if (payload.type === 'streaming_delta' && payload.streamingMessageId) {
         const deltaChars =
@@ -2334,8 +2543,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 }
               : t
           )
-          persistSideChat(msgs)
-          persistThreads(nextThreads)
+          // Avoid synchronous JSON.stringify / IPC thrashing on every token; sendSideChatMessage persists on finish/error
           return { sideChatMessages: msgs, threads: nextThreads, isSideChatExpired: false }
         })
       } else if (payload.type === 'token_stats' && payload.tokenStats) {
@@ -2445,13 +2653,22 @@ export const useAppStore = create<AppState>((set, get) => ({
         })
         if (nextThreadsToPersist) {
           persistThreads(nextThreadsToPersist)
+          if (!busy) {
+            set((s) => ({
+              threads: compactInactiveThreadsForMemory(s.threads, s.activeThreadId, s.threadRuntimes)
+            }))
+          }
         }
       }
       })
     }
 
+    if (activeQuickLauncherUnsubscribe) {
+      activeQuickLauncherUnsubscribe()
+      activeQuickLauncherUnsubscribe = null
+    }
     if (typeof window.claudeDesktop?.onOpenQuickLauncher === 'function') {
-      window.claudeDesktop.onOpenQuickLauncher(() => {
+      activeQuickLauncherUnsubscribe = window.claudeDesktop.onOpenQuickLauncher(() => {
         set({ isQuickLauncherOpen: true })
       })
     }
@@ -2754,6 +2971,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       title: '新任务线程',
       workspaceDir: targetDir,
       messages: [],
+      messageCount: 0,
+      messagesLoaded: true,
       sideChatMessages: [],
       sideChatUpdatedAt: undefined,
       sideChatExpired: false,
@@ -2764,29 +2983,32 @@ export const useAppStore = create<AppState>((set, get) => ({
       toolCount: 0
     }
     const freshRuntime = createDefaultThreadRuntime()
-    const nextThreads = [newThread, ...updatedThreads]
+    const nextThreadsToSave = [newThread, ...updatedThreads]
     persistWorkbenchSubView('chat')
-    set((state) => ({
-      threads: nextThreads,
-      activeThreadId: newThread.id,
-      threadRuntimes: {
+    persistThreads(nextThreadsToSave)
+    set((state) => {
+      const nextRuntimes = {
         ...state.threadRuntimes,
         [newThread.id]: freshRuntime
-      },
-      messages: [],
-      sideChatMessages: [],
-      isSideChatExpired: false,
-      isSideChatOpen: false,
-      isSideChatMode: false,
-      isBusy: false,
-      busyStartedAt: null,
-      liveOutputTokens: 0,
-      pendingApproval: null,
-      tokenStats: freshRuntime.tokenStats,
-      terminalLogs: [],
-      workbenchSubView: 'chat'
-    }))
-    persistThreads(nextThreads)
+      }
+      return {
+        threads: compactInactiveThreadsForMemory(nextThreadsToSave, newThread.id, nextRuntimes),
+        activeThreadId: newThread.id,
+        threadRuntimes: nextRuntimes,
+        messages: [],
+        sideChatMessages: [],
+        isSideChatExpired: false,
+        isSideChatOpen: false,
+        isSideChatMode: false,
+        isBusy: false,
+        busyStartedAt: null,
+        liveOutputTokens: 0,
+        pendingApproval: null,
+        tokenStats: freshRuntime.tokenStats,
+        terminalLogs: [],
+        workbenchSubView: 'chat'
+      }
+    })
 
     // Register the new active thread on backend WITHOUT aborting any running background threads!
     await window.claudeDesktop.setSessionMessages({
@@ -2798,6 +3020,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   switchThread: async (threadId) => {
+    const switchSeq = ++latestSwitchSeq
     const state = get()
     // Save departing thread's snapshot while keeping any active background execution untouched!
     const currentId = state.activeThreadId
@@ -2826,20 +3049,42 @@ export const useAppStore = create<AppState>((set, get) => ({
     let target = baseThreads.find((t) => t.id === threadId)
     if (!target) return
 
+    // Persist departing thread snapshot before dehydrating inactive threads in RAM
+    persistThreads(baseThreads)
+
+    if (target.messagesLoaded === false) {
+      target = await hydrateThreadIfNeeded(target)
+      if (switchSeq !== latestSwitchSeq) return
+    }
+
     target = sanitizeThreadSideChat(target)
-    const targetRt = state.threadRuntimes[target.id] || createDefaultThreadRuntime()
+    const latestRuntimes = get().threadRuntimes
+    const targetRt = latestRuntimes[target.id] || createDefaultThreadRuntime()
     if (isSwitchingAway && !targetRt.isBusy) {
+      const cleanMsgs = sanitizeRestoredMessages(target.messages)
       target = {
         ...target,
-        messages: sanitizeRestoredMessages(target.messages)
+        messages: cleanMsgs,
+        messageCount: cleanMsgs.length,
+        messagesLoaded: true
       }
     }
-    const nextThreads = baseThreads.map((t) => (t.id === target!.id ? target! : t))
+    const hydratedList = get().threads.map((t) => {
+      if (t.id === target!.id) return target!
+      const fromBase = baseThreads.find((b) => b.id === t.id)
+      return fromBase || t
+    })
+    persistThreads(hydratedList)
+    const memorySafeThreads = compactInactiveThreadsForMemory(
+      hydratedList,
+      target.id,
+      latestRuntimes
+    )
     const shouldOpenSideChat = Boolean(target.isSideChatOpen)
 
     // Update Zustand activeThreadId, threads & restored per-thread runtime BEFORE IPC sync
     set({
-      threads: nextThreads,
+      threads: memorySafeThreads,
       activeThreadId: target.id,
       messages: target.messages,
       sideChatMessages: target.sideChatMessages || [],
@@ -2859,9 +3104,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       workbenchSubView: 'chat'
     })
     persistWorkbenchSubView('chat')
-    persistThreads(nextThreads)
 
-    if (target.workspaceDir && target.workspaceDir !== state.config?.workspaceDir) {
+    const latestConfig = get().config
+    if (target.workspaceDir && target.workspaceDir !== latestConfig?.workspaceDir) {
       await get().switchProjectFolder(target.workspaceDir)
     }
 
@@ -2883,7 +3128,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     )
     set({ threads: nextThreads })
     persistThreads(nextThreads)
-    void flushThreadsToDiskNow(nextThreads)
+    void flushThreadsToDiskNow()
   },
 
   togglePinThread: (threadId) => {
@@ -2916,6 +3161,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         title: '新任务线程',
         workspaceDir: targetDir,
         messages: [],
+        messageCount: 0,
+        messagesLoaded: true,
         sideChatMessages: [],
         sideChatUpdatedAt: undefined,
         sideChatExpired: false,
@@ -2953,18 +3200,28 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     if (state.activeThreadId === threadId) {
-      let nextActive = sanitizeThreadSideChat(remaining[0])
+      const hydratedCandidate = await hydrateThreadIfNeeded(remaining[0])
+      let nextActive = sanitizeThreadSideChat(hydratedCandidate)
       const nextRt = nextRuntimes[nextActive.id] || createDefaultThreadRuntime()
       if (!nextRt.isBusy) {
+        const cleanMsgs = sanitizeRestoredMessages(nextActive.messages)
         nextActive = {
           ...nextActive,
-          messages: sanitizeRestoredMessages(nextActive.messages)
+          messages: cleanMsgs,
+          messageCount: cleanMsgs.length,
+          messagesLoaded: true
         }
       }
       const nextRemaining = remaining.map((t) => (t.id === nextActive.id ? nextActive : t))
+      persistThreads(nextRemaining)
+      const memorySafeRemaining = compactInactiveThreadsForMemory(
+        nextRemaining,
+        nextActive.id,
+        nextRuntimes
+      )
       const nextSideOpen = Boolean(nextActive.isSideChatOpen)
       set({
-        threads: nextRemaining,
+        threads: memorySafeRemaining,
         activeThreadId: nextActive.id,
         threadRuntimes: nextRuntimes,
         messages: nextActive.messages,
@@ -2979,7 +3236,6 @@ export const useAppStore = create<AppState>((set, get) => ({
         tokenStats: nextRt.tokenStats,
         terminalLogs: nextRt.terminalLogs
       })
-      persistThreads(nextRemaining)
       if (nextActive.workspaceDir && nextActive.workspaceDir !== state.config?.workspaceDir) {
         await get().switchProjectFolder(nextActive.workspaceDir)
       }
@@ -3044,6 +3300,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       title: branchTitle,
       workspaceDir: currentThread.workspaceDir,
       messages: branchedMessages,
+      messageCount: branchedMessages.length,
+      messagesLoaded: true,
       sideChatMessages: [],
       sideChatUpdatedAt: undefined,
       sideChatExpired: false,
@@ -3055,35 +3313,38 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
 
     const branchRt = createDefaultThreadRuntime()
-    const nextThreads = [newThread, ...baseThreads]
+    const nextThreadsToSave = [newThread, ...baseThreads]
+    persistWorkbenchSubView('chat')
+    persistThreads(nextThreadsToSave)
     // 1. Immediately switch store state so subsequent updates target the new branch thread
-    set((s) => ({
-      threads: nextThreads,
-      activeThreadId: newThread.id,
-      threadRuntimes: {
+    set((s) => {
+      const nextRuntimes = {
         ...s.threadRuntimes,
         [newThread.id]: branchRt
-      },
-      messages: branchedMessages,
-      sideChatMessages: [],
-      isSideChatExpired: false,
-      isSideChatOpen: false,
-      isSideChatMode: false,
-      isBusy: false,
-      busyStartedAt: null,
-      liveOutputTokens: 0,
-      pendingApproval: null,
-      tokenStats: branchRt.tokenStats,
-      terminalLogs: [],
-      workbenchSubView: 'chat',
-      toastNotification: {
-        title: '已创建对话分支',
-        body: `保留了此节点前共 ${branchedMessages.length} 条完整上下文`,
-        timestamp: Date.now()
       }
-    }))
-    persistWorkbenchSubView('chat')
-    persistThreads(nextThreads)
+      return {
+        threads: compactInactiveThreadsForMemory(nextThreadsToSave, newThread.id, nextRuntimes),
+        activeThreadId: newThread.id,
+        threadRuntimes: nextRuntimes,
+        messages: branchedMessages,
+        sideChatMessages: [],
+        isSideChatExpired: false,
+        isSideChatOpen: false,
+        isSideChatMode: false,
+        isBusy: false,
+        busyStartedAt: null,
+        liveOutputTokens: 0,
+        pendingApproval: null,
+        tokenStats: branchRt.tokenStats,
+        terminalLogs: [],
+        workbenchSubView: 'chat',
+        toastNotification: {
+          title: '已创建对话分支',
+          body: `保留了此节点前共 ${branchedMessages.length} 条完整上下文`,
+          timestamp: Date.now()
+        }
+      }
+    })
 
     // 2. Sync branched messages to the new branch thread's backend engine without interrupting source thread
     await window.claudeDesktop.setSessionMessages({

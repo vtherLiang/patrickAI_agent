@@ -269,6 +269,23 @@ export const CodexTerminalPanel: React.FC<{ isVisible: boolean }> = ({ isVisible
     init()
   }, [config?.workspaceDir, createClientXterm, fitSession, isDarkTheme, spawnNewSession])
 
+  // Dispose client-side XTerm UI instances (timers, canvases, DOM listeners) on unmount
+  // while keeping backend PTY processes alive for seamless restoration on remount
+  useEffect(() => {
+    const instancesMap = instancesRef.current
+    return () => {
+      for (const inst of instancesMap.values()) {
+        try {
+          inst.term.dispose()
+        } catch {
+          // ignore
+        }
+      }
+      instancesMap.clear()
+      initializedRef.current = false
+    }
+  }, [])
+
   // Subscribe to backend PTY stream events (pty_data / pty_exit)
   useEffect(() => {
     if (!window.claudeDesktop?.onStreamUpdate) return

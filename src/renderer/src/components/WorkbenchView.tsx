@@ -39,6 +39,7 @@ import { KnowledgeBaseView } from './KnowledgeBaseView'
 import { CodexRightInspector } from './CodexRightInspector'
 import { CodexSideChatDrawer } from './CodexSideChatDrawer'
 import { AttachmentContextMenu } from './AttachmentContextMenu'
+import { MessageTurnErrorBoundary } from './ErrorBoundary'
 import { isKnowledgeBaseCompatibleAttachment } from '../utils/attachmentUtils'
 import {
   ClaudeLiveStatusPhase,
@@ -1474,9 +1475,25 @@ export const WorkbenchView: React.FC = () => {
                     const userTurn = group.userTurn
                     const ast = group.assistantTurn
                     const isLastGroup = groupIdx === transcriptGroups.length - 1
+                    const rawFallbackText = [
+                      userTurn?.message?.content ? `[User]\n${userTurn.message.content}` : '',
+                      ast
+                        ? `[Assistant]\n${ast.segments
+                            .filter((s): s is Extract<AssistantTurnSegment, { kind: 'prose' }> => s.kind === 'prose')
+                            .map((s) => s.content)
+                            .join('\n\n')}`
+                        : ''
+                    ]
+                      .filter(Boolean)
+                      .join('\n\n')
 
                     return (
-                      <div key={group.id} className="relative turn-group space-y-3 pb-2">
+                      <MessageTurnErrorBoundary
+                        key={group.id}
+                        turnId={group.id}
+                        rawFallbackText={rawFallbackText}
+                      >
+                        <div className="relative turn-group space-y-3 pb-2">
                         {userTurn && (
                           <StickyUserPromptCard
                             userTurn={userTurn}
@@ -1715,7 +1732,8 @@ export const WorkbenchView: React.FC = () => {
                             )}
                           </div>
                         )}
-                      </div>
+                        </div>
+                      </MessageTurnErrorBoundary>
                     )
                   })}
 

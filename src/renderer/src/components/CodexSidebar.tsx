@@ -197,7 +197,7 @@ const ThreadRow: React.FC<{
             <span className="text-[#D97757] font-medium">执行中</span>
           )}
           {thread.toolCount > 0 && <span className="font-mono">{thread.toolCount} tools</span>}
-          {thread.messages.length === 0 && !hasDraft && <span>新会话</span>}
+          {(thread.messageCount ?? thread.messages.length) === 0 && !hasDraft && <span>新会话</span>}
         </div>
       </div>
     </div>
@@ -353,6 +353,93 @@ const ThreadContextMenu: React.FC<{
   )
 }
 
+type PendingSidebarConfirm =
+  | { type: 'project'; project: WorkspaceProject }
+  | { type: 'thread'; thread: CodexThread }
+
+const SidebarConfirmModal: React.FC<{
+  title: string
+  targetName: string
+  descriptionPrefix: string
+  descriptionSuffix: string
+  notice: string
+  confirmLabel: string
+  onCancel: () => void
+  onConfirm: () => void | Promise<void>
+}> = ({
+  title,
+  targetName,
+  descriptionPrefix,
+  descriptionSuffix,
+  notice,
+  confirmLabel,
+  onCancel,
+  onConfirm
+}) => {
+  const onConfirmRef = useRef(onConfirm)
+  const onCancelRef = useRef(onCancel)
+  onConfirmRef.current = onConfirm
+  onCancelRef.current = onCancel
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent): void => {
+      if (e.isComposing) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onCancelRef.current()
+      } else if (e.key === 'Enter') {
+        e.preventDefault()
+        void onConfirmRef.current()
+      }
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [])
+
+  return createPortal(
+    <div
+      onClick={onCancel}
+      className="animate-apple-backdrop fixed inset-0 z-50 bg-black/35 backdrop-blur-xs flex items-center justify-center p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="animate-apple-modal w-full max-w-[320px] rounded-[22px] bg-white border border-black/[0.08] shadow-[0_20px_50px_rgba(0,0,0,0.16),0_4px_16px_rgba(0,0,0,0.06)] p-6 flex flex-col items-center text-center select-none"
+      >
+        <h3 className="text-[16px] font-semibold text-[#1d1d1f] tracking-tight mb-2.5">
+          {title}
+        </h3>
+
+        <p className="text-[13px] text-[#3a3a3c] leading-snug mb-2 break-words max-w-full">
+          {descriptionPrefix}
+          <span className="font-semibold text-[#1d1d1f]">“{targetName}”</span>
+          {descriptionSuffix}
+        </p>
+
+        <p className="text-[11.5px] text-[#86868b] leading-relaxed mb-6">{notice}</p>
+
+        <div className="flex items-center gap-2.5 w-full">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="apple-press flex-1 py-2 px-3 rounded-xl bg-[#E5E5EA] hover:bg-[#dcdce0] text-[#1d1d1f] text-[13px] font-medium transition-colors"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            onClick={() => void onConfirm()}
+            className="apple-press flex-1 py-2 px-3 rounded-xl bg-[#FF3B30] hover:bg-[#E0342B] text-white text-[13px] font-medium shadow-[0_2px_8px_rgba(255,59,48,0.25)] transition-all"
+          >
+            {confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body
+  )
+}
+
 /**
  * Full OpenAI Codex Desktop Left Sidebar Replica for Feature A:
  * - New Thread (`⌘N`) + Add Folder Project (`⌘O`)
@@ -387,7 +474,7 @@ export const CodexSidebar: React.FC = () => {
 
   const [filterQuery, setFilterQuery] = useState('')
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({})
-  const [projectToDelete, setProjectToDelete] = useState<WorkspaceProject | null>(null)
+  const [pendingConfirm, setPendingConfirm] = useState<PendingSidebarConfirm | null>(null)
   const [contextMenu, setContextMenu] = useState<{
     threadId: string
     x: number
@@ -419,23 +506,6 @@ export const CodexSidebar: React.FC = () => {
   const contextMenuThread = contextMenu
     ? threads.find((t) => t.id === contextMenu.threadId) || null
     : null
-
-  useEffect(() => {
-    if (!projectToDelete) return
-
-    const handleKeyDown = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        setProjectToDelete(null)
-      } else if (e.key === 'Enter') {
-        const path = projectToDelete.path
-        setProjectToDelete(null)
-        removeProjectFolder(path)
-      }
-    }
-
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [projectToDelete, removeProjectFolder])
 
   const projects: WorkspaceProject[] =
     config?.projects && config.projects.length > 0
@@ -517,7 +587,7 @@ export const CodexSidebar: React.FC = () => {
       }}
       onSelect={() => switchThread(t.id)}
       onPin={() => togglePinThread(t.id)}
-      onArchive={() => archiveThread(t.id)}
+      onArchive={() => setPendingConfirm({ type: 'thread', thread: t })}
     />
   )
 
@@ -776,7 +846,7 @@ export const CodexSidebar: React.FC = () => {
                       {projects.length > 1 && (
                         <button
                           type="button"
-                          onClick={() => setProjectToDelete(proj)}
+                          onClick={() => setPendingConfirm({ type: 'project', project: proj })}
                           title="从侧边栏移除该项目文件夹"
                           className="w-6 h-6 rounded-md hover:bg-black/[0.08] opacity-0 group-hover:opacity-100 flex items-center justify-center text-[#86868b] hover:text-[#FF3B30] transition-all"
                         >
@@ -834,60 +904,47 @@ export const CodexSidebar: React.FC = () => {
         onClose={() => setContextMenu(null)}
         onRename={() => startRenaming(contextMenuThread)}
         onTogglePin={() => togglePinThread(contextMenuThread.id)}
-        onArchive={() => archiveThread(contextMenuThread.id)}
+        onArchive={() => setPendingConfirm({ type: 'thread', thread: contextMenuThread })}
       />
     )}
 
-    {/* 移除项目二次确认弹窗 */}
-    {projectToDelete && (
-      <div
-        onClick={() => setProjectToDelete(null)}
-        className="animate-apple-backdrop fixed inset-0 z-50 bg-black/35 backdrop-blur-xs flex items-center justify-center p-4"
-      >
-        <div
-          onClick={(e) => e.stopPropagation()}
-          className="animate-apple-modal w-full max-w-[320px] rounded-[22px] bg-white border border-black/[0.08] shadow-[0_20px_50px_rgba(0,0,0,0.16),0_4px_16px_rgba(0,0,0,0.06)] p-6 flex flex-col items-center text-center select-none"
-        >
-          {/* Title */}
-          <h3 className="text-[16px] font-semibold text-[#1d1d1f] tracking-tight mb-2.5">
-            移除项目文件夹？
-          </h3>
+    {/* 归档线程 / 移除项目二次确认弹窗 */}
+    {pendingConfirm?.type === 'project' && (
+      <SidebarConfirmModal
+        title="移除项目文件夹？"
+        descriptionPrefix="确定要从侧边栏移除项目 "
+        targetName={pendingConfirm.project.name}
+        descriptionSuffix=" 吗？"
+        notice="此操作仅从侧边栏中移除，不会删除磁盘上的本地文件。"
+        confirmLabel="确认移除"
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={async () => {
+          const path = pendingConfirm.project.path
+          setPendingConfirm(null)
+          await removeProjectFolder(path)
+        }}
+      />
+    )}
 
-          {/* Description */}
-          <p className="text-[13px] text-[#3a3a3c] leading-snug mb-2">
-            确定要从侧边栏移除项目{' '}
-            <span className="font-semibold text-[#1d1d1f]">“{projectToDelete.name}”</span>{' '}
-            吗？
-          </p>
-
-          {/* Reassurance Notice */}
-          <p className="text-[11.5px] text-[#86868b] leading-relaxed mb-6">
-            此操作仅从侧边栏中移除，不会删除磁盘上的本地文件。
-          </p>
-
-          {/* Action Buttons */}
-          <div className="flex items-center gap-2.5 w-full">
-            <button
-              type="button"
-              onClick={() => setProjectToDelete(null)}
-              className="apple-press flex-1 py-2 px-3 rounded-xl bg-[#E5E5EA] hover:bg-[#dcdce0] text-[#1d1d1f] text-[13px] font-medium transition-colors"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              onClick={async () => {
-                const path = projectToDelete.path
-                setProjectToDelete(null)
-                await removeProjectFolder(path)
-              }}
-              className="apple-press flex-1 py-2 px-3 rounded-xl bg-[#FF3B30] hover:bg-[#E0342B] text-white text-[13px] font-medium shadow-[0_2px_8px_rgba(255,59,48,0.25)] transition-all"
-            >
-              确认移除
-            </button>
-          </div>
-        </div>
-      </div>
+    {pendingConfirm?.type === 'thread' && (
+      <SidebarConfirmModal
+        title="归档移除线程？"
+        descriptionPrefix="确定要归档移除线程 "
+        targetName={pendingConfirm.thread.title}
+        descriptionSuffix=" 吗？"
+        notice={
+          pendingConfirm.thread.status === 'running'
+            ? '该线程当前仍在执行中，归档后将从侧边栏列表移除，不会删除磁盘上的本地文件。'
+            : '归档后将从侧边栏列表移除该对话记录，不会删除磁盘上的本地文件。'
+        }
+        confirmLabel="确认归档"
+        onCancel={() => setPendingConfirm(null)}
+        onConfirm={async () => {
+          const threadId = pendingConfirm.thread.id
+          setPendingConfirm(null)
+          await archiveThread(threadId)
+        }}
+      />
     )}
   </>
   )

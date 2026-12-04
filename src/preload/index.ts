@@ -74,7 +74,15 @@ export interface ClaudeDesktopBridge {
   killPty: (id: string) => Promise<boolean>
   listPty: () => Promise<PtySessionInfo[]>
   loadThreads: () => Promise<unknown[]>
+  loadThreadSummaries: () => Promise<unknown[]>
+  getThread: (threadId: string) => Promise<unknown | null>
   saveThreads: (threads: unknown[]) => Promise<boolean>
+  upsertThreads: (payload: {
+    threads?: unknown[]
+    deletedIds?: string[]
+    orderedIds?: string[]
+  }) => Promise<boolean>
+  deleteThread: (threadId: string) => Promise<boolean>
   pickAttachments: () => Promise<ChatAttachment[]>
   parseAttachmentPaths: (paths: string[]) => Promise<ChatAttachment[]>
   parseDataAttachment: (payload: {
@@ -221,7 +229,11 @@ const api: ClaudeDesktopBridge = {
   killPty: (id) => ipcRenderer.invoke(IPC_CHANNELS.PTY_KILL, id),
   listPty: () => ipcRenderer.invoke(IPC_CHANNELS.PTY_LIST),
   loadThreads: () => ipcRenderer.invoke(IPC_CHANNELS.THREADS_LOAD),
+  loadThreadSummaries: () => ipcRenderer.invoke(IPC_CHANNELS.THREADS_LOAD_SUMMARIES),
+  getThread: (threadId) => ipcRenderer.invoke(IPC_CHANNELS.THREADS_GET, threadId),
   saveThreads: (threads) => ipcRenderer.invoke(IPC_CHANNELS.THREADS_SAVE, threads),
+  upsertThreads: (payload) => ipcRenderer.invoke(IPC_CHANNELS.THREADS_UPSERT, payload),
+  deleteThread: (threadId) => ipcRenderer.invoke(IPC_CHANNELS.THREADS_DELETE, threadId),
   pickAttachments: () => ipcRenderer.invoke(IPC_CHANNELS.PICK_ATTACHMENTS),
   parseAttachmentPaths: (paths) => ipcRenderer.invoke(IPC_CHANNELS.PARSE_ATTACHMENT_PATHS, paths),
   parseDataAttachment: (payload) =>

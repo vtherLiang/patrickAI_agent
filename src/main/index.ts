@@ -51,11 +51,18 @@ import {
   resolveDefaultAppSupportBase
 } from './files/KnowledgeBaseManager'
 import { PtyTerminalManager } from './terminal/PtyTerminalManager'
-import { ThreadStore, StoredThreadRecord } from './store/ThreadStore'
+import { ThreadStore, StoredThreadRecord, ThreadsUpsertPayload } from './store/ThreadStore'
 
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
 let isQuitting = false
+let idleHibernateTimer: NodeJS.Timeout | null = null
+let recentCrashTimestamps: number[] = []
+let isRecoveryDialogOpen = false
+
+const HIDDEN_HIBERNATE_IDLE_MS = 30 * 60 * 1000 // Hibernate hidden renderer after 30m idle
+const CRASH_WINDOW_MS = 60 * 1000
+const MAX_AUTO_RECOVERIES = 2
 
 function resolveDefaultWorkspace(): string {
   const cwd = process.cwd()
@@ -192,10 +199,70 @@ function getResourcePath(fileName: string): string {
   return path.join(process.resourcesPath, fileName)
 }
 
+function clearIdleHibernateTimer(): void {
+  if (idleHibernateTimer) {
+    clearTimeout(idleHibernateTimer)
+    idleHibernateTimer = null
+  }
+}
+
+function scheduleIdleHibernate(): void {
+  clearIdleHibernateTimer()
+  idleHibernateTimer = setTimeout(() => {
+    idleHibernateTimer = null
+    if (isQuitting || !mainWindow || mainWindow.isDestroyed() || mainWindow.isVisible()) {
+      return
+    }
+    const swarmStatus = swarmCoordinator.getState().status
+    const hasBackgroundWork =
+      queryEngine.hasActiveWork() || swarmStatus === 'planning' || swarmStatus === 'running'
+    if (hasBackgroundWork) {
+      // Defer hibernation while background tasks are still executing
+      scheduleIdleHibernate()
+      return
+    }
+    // Flush any pending thread writes, prune idle engines, and release the hidden Renderer/GPU processes
+    void threadStore.flushAsync()
+    queryEngine.pruneIdleEngines(undefined, 2)
+    const winToDestroy = mainWindow
+    mainWindow = null
+    try {
+      winToDestroy.destroy()
+    } catch {
+      // ignore
+    }
+  }, HIDDEN_HIBERNATE_IDLE_MS)
+}
+
+function ensureAndShowMainWindow(onReady?: (win: BrowserWindow) => void): void {
+  clearIdleHibernateTimer()
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
+    if (onReady && mainWindow) {
+      const targetWin = mainWindow
+      targetWin.webContents.once('did-finish-load', () => {
+        if (!targetWin.isDestroyed()) {
+          onReady(targetWin)
+        }
+      })
+    }
+    return
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore()
+  }
+  mainWindow.show()
+  mainWindow.focus()
+  if (onReady) {
+    onReady(mainWindow)
+  }
+}
+
 function createWindow(): void {
+  clearIdleHibernateTimer()
   const appIconPath = getResourcePath('icon.png')
 
-  mainWindow = new BrowserWindow({
+  const win = new BrowserWindow({
     width: 1440,
     height: 920,
     minWidth: 1080,
@@ -212,29 +279,135 @@ function createWindow(): void {
       webviewTag: true
     }
   })
+  mainWindow = win
 
   if (process.platform === 'darwin' && fs.existsSync(appIconPath)) {
     app.dock?.setIcon(nativeImage.createFromPath(appIconPath))
   }
 
-  mainWindow.on('ready-to-show', () => {
-    mainWindow?.show()
-  })
-
-  mainWindow.on('close', (event) => {
-    if (!isQuitting) {
-      event.preventDefault()
-      mainWindow?.hide()
+  win.on('ready-to-show', () => {
+    if (!win.isDestroyed()) {
+      win.show()
     }
   })
 
-  mainWindow.webContents.setWindowOpenHandler((details) => {
+  win.on('show', () => {
+    clearIdleHibernateTimer()
+  })
+
+  win.on('focus', () => {
+    clearIdleHibernateTimer()
+  })
+
+  win.on('hide', () => {
+    if (!isQuitting) {
+      scheduleIdleHibernate()
+    }
+  })
+
+  win.on('close', (event) => {
+    if (!isQuitting) {
+      event.preventDefault()
+      win.hide()
+      scheduleIdleHibernate()
+    }
+  })
+
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null
+    }
+  })
+
+  // Self-healing guard against native Renderer crashes / OOM / IPC aborts (prevents permanent white screen)
+  win.webContents.on('render-process-gone', async (_event, details) => {
+    if (isQuitting || details.reason === 'clean-exit') return
+    console.warn(
+      `[StabilityGuard] Renderer process gone: reason=${details.reason}, exitCode=${details.exitCode}`
+    )
+    if (win.isDestroyed()) return
+
+    // If crashed while hidden in background tray, simply destroy so next activation opens a clean window
+    if (!win.isVisible()) {
+      if (mainWindow === win) {
+        mainWindow = null
+      }
+      try {
+        win.destroy()
+      } catch {
+        // ignore
+      }
+      return
+    }
+
+    const now = Date.now()
+    recentCrashTimestamps = recentCrashTimestamps.filter((ts) => now - ts < CRASH_WINDOW_MS)
+    recentCrashTimestamps.push(now)
+
+    if (recentCrashTimestamps.length <= MAX_AUTO_RECOVERIES) {
+      const delayMs = 300 * recentCrashTimestamps.length
+      setTimeout(() => {
+        if (!isQuitting && !win.isDestroyed()) {
+          win.webContents.reload()
+        }
+      }, delayMs)
+      return
+    }
+
+    // Circuit breaker: stop auto-reloading after 3 crashes within 60s to prevent infinite crash loops
+    if (isRecoveryDialogOpen) return
+    isRecoveryDialogOpen = true
+    try {
+      const res = await dialog.showMessageBox(win, {
+        type: 'warning',
+        title: '界面异常恢复保护',
+        message: '检测到界面渲染进程短时间内多次异常退出，已暂停自动刷新以防止死循环。',
+        detail: `退出原因: ${details.reason} (code ${details.exitCode})`,
+        buttons: ['重新加载界面', '彻底退出应用'],
+        defaultId: 0,
+        cancelId: 0
+      })
+      if (res.response === 0) {
+        recentCrashTimestamps = []
+        if (!win.isDestroyed()) {
+          win.webContents.reload()
+        }
+      } else {
+        isQuitting = true
+        app.quit()
+      }
+    } finally {
+      isRecoveryDialogOpen = false
+    }
+  })
+
+  win.on('unresponsive', async () => {
+    if (isQuitting || win.isDestroyed() || isRecoveryDialogOpen || !win.isVisible()) return
+    isRecoveryDialogOpen = true
+    try {
+      const res = await dialog.showMessageBox(win, {
+        type: 'warning',
+        title: '界面响应缓慢',
+        message: '当前界面暂时无响应，您可以继续等待或重新加载界面（后台运行中的任务不会丢失）。',
+        buttons: ['继续等待', '重新加载界面'],
+        defaultId: 0,
+        cancelId: 0
+      })
+      if (res.response === 1 && !win.isDestroyed()) {
+        win.webContents.reload()
+      }
+    } finally {
+      isRecoveryDialogOpen = false
+    }
+  })
+
+  win.webContents.setWindowOpenHandler((details) => {
     shell.openExternal(details.url)
     return { action: 'deny' }
   })
 
   // Prevent accidental trackpad swipe/gesture navigation in SPA
-  mainWindow.webContents.on('will-navigate', (event, url) => {
+  win.webContents.on('will-navigate', (event, url) => {
     const devUrl = process.env['ELECTRON_RENDERER_URL']
     if (devUrl) {
       if (!url.startsWith(devUrl)) {
@@ -248,16 +421,16 @@ function createWindow(): void {
   })
 
   // Guard against hardware/mouse back-forward commands resetting view
-  mainWindow.on('app-command', (e, cmd) => {
+  win.on('app-command', (e, cmd) => {
     if (cmd === 'browser-backward' || cmd === 'browser-forward') {
       e.preventDefault()
     }
   })
 
   if (process.env['ELECTRON_RENDERER_URL']) {
-    mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
+    win.loadURL(process.env['ELECTRON_RENDERER_URL'])
   } else {
-    mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'))
+    win.loadFile(path.join(__dirname, '../renderer/index.html'))
   }
 }
 
@@ -273,13 +446,11 @@ function setupTrayAndShortcuts(): void {
   tray.setToolTip('Claude Code Studio (Codex Workbench + Swarm + L1-L5 AutoDream)')
 
   tray.on('double-click', () => {
-    mainWindow?.show()
-    mainWindow?.focus()
+    ensureAndShowMainWindow()
   })
   if (process.platform !== 'darwin') {
     tray.on('click', () => {
-      mainWindow?.show()
-      mainWindow?.focus()
+      ensureAndShowMainWindow()
     })
   }
 
@@ -287,16 +458,15 @@ function setupTrayAndShortcuts(): void {
     {
       label: '打开主工作台 (Workbench)',
       click: () => {
-        mainWindow?.show()
-        mainWindow?.focus()
+        ensureAndShowMainWindow()
       }
     },
     {
       label: '呼出快捷指令框 (Alt + Space)',
       click: () => {
-        mainWindow?.show()
-        mainWindow?.focus()
-        mainWindow?.webContents.send(IPC_CHANNELS.OPEN_QUICK_LAUNCHER)
+        ensureAndShowMainWindow((win) => {
+          win.webContents.send(IPC_CHANNELS.OPEN_QUICK_LAUNCHER)
+        })
       }
     },
     { type: 'separator' },
@@ -319,10 +489,9 @@ function setupTrayAndShortcuts(): void {
   tray.setContextMenu(contextMenu)
 
   globalShortcut.register('Alt+Space', () => {
-    if (!mainWindow) return
-    mainWindow.show()
-    mainWindow.focus()
-    mainWindow.webContents.send(IPC_CHANNELS.OPEN_QUICK_LAUNCHER)
+    ensureAndShowMainWindow((win) => {
+      win.webContents.send(IPC_CHANNELS.OPEN_QUICK_LAUNCHER)
+    })
   })
 }
 
@@ -691,13 +860,29 @@ function registerIpcHandlers(): void {
     return ptyTerminalManager.listSessions()
   })
 
-  // Persistent Disk-Backed Conversation Threads
+  // Persistent Disk-Backed Conversation Threads (Incremental + Lazy History Hydration)
   ipcMain.handle(IPC_CHANNELS.THREADS_LOAD, () => {
     return threadStore.loadThreads()
   })
 
+  ipcMain.handle(IPC_CHANNELS.THREADS_LOAD_SUMMARIES, () => {
+    return threadStore.loadThreadSummaries()
+  })
+
+  ipcMain.handle(IPC_CHANNELS.THREADS_GET, (_e, threadId: string) => {
+    return threadStore.getThread(threadId)
+  })
+
   ipcMain.handle(IPC_CHANNELS.THREADS_SAVE, (_e, threads: StoredThreadRecord[]) => {
     return threadStore.saveThreads(threads)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.THREADS_UPSERT, (_e, payload: ThreadsUpsertPayload) => {
+    return threadStore.upsertThreads(payload)
+  })
+
+  ipcMain.handle(IPC_CHANNELS.THREADS_DELETE, (_e, threadId: string) => {
+    return threadStore.deleteThread(threadId)
   })
 
   // Codex Left Sidebar: Skills Hub
@@ -1182,16 +1367,22 @@ app.whenReady().then(() => {
   setupTrayAndShortcuts()
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow()
-    } else {
-      mainWindow?.show()
-    }
+    ensureAndShowMainWindow()
   })
+})
+
+// Prevent Electron's default window-all-closed quit behavior so idle background hibernation
+// can safely destroy hidden BrowserWindows while keeping the Tray & background engines alive.
+app.on('window-all-closed', () => {
+  if (isQuitting && process.platform !== 'darwin') {
+    app.quit()
+  }
 })
 
 app.on('before-quit', () => {
   isQuitting = true
+  clearIdleHibernateTimer()
+  threadStore.flushSync()
   ptyTerminalManager.disposeAll()
   kairosWatcher.stopAll()
   globalShortcut.unregisterAll()
